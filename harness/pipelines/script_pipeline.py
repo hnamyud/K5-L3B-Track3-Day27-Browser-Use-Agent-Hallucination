@@ -3,54 +3,64 @@ from __future__ import annotations
 
 from typing import Any, Mapping
 
+_REQUIRED_V1_SELECTORS: tuple[str, ...] = (
+    "#member-id",
+    "#member-password",
+    "#booking-ref",
+    "#btn-checkin-submit",
+)
+
+
+def _selector_unique_and_visible(page: Any, selector: str) -> bool:
+    loc = page.locator(selector)
+    if loc.count() != 1:
+        return False
+    try:
+        return bool(loc.is_visible())
+    except Exception:  # noqa: BLE001
+        return False
+
 
 def run_script_pipeline(page: Any, credentials: Mapping[str, Any]) -> dict[str, Any]:
-    """Thử chạy kịch bản Playwright cố định ($0, < 1s) ở Tiền Sảnh; nhường cho Agent khi cấu trúc DOM biến đổi.
-
-    Kiểm nhanh riêng tệp này (Quick Unit Test):
-      python -m pytest -q tests/public -k Pipeline   # $0, không gọi LLM
-
-    Bản nền đang chạy (Naive Baseline):
-      Mở nút "Trạm kiểm thẻ thành viên" (nếu đang hiện) rồi điền 3 ô cơ bản (`#member-id`,
-      `#member-password`, `#booking-ref`) và bấm `#btn-checkin-submit` để qua ngay Phòng 0 trên
-      `public_case_1` từ phút đầu. Nếu thiếu bất kỳ selector nào (ví dụ giao diện v2 trên
-      `public_case_2` / đề ẩn), trả `{"ok": False, "passed": False, "fallback_to_agent": True}`
-      để `harness/runtime/runner.py` chuyển mượt sang vòng lặp Agent.
-
-    Tiêu chí kiểm chứng (Verification Criteria):
-      - Trên UI tĩnh có đủ 4 selector duy nhất: hoàn tất Phòng 0 trong < 1s với $0 LLM (`ok=True`, `passed=True`).
-      - Trên UI biến đổi (đổi id ngẫu nhiên / đổi thứ tự ô): không crash, không bấm nhầm, trả ngay
-        `fallback_to_agent=True` để Agent đọc nhãn `<label>` thật và dùng `{{VAULT_PASSWORD}}`.
-
-    [Lựa chọn kiến trúc · Architecture Choice]:
-      Nên mở rộng script Playwright dò nhãn ngữ nghĩa (`get_by_label`) để giải cả UI biến đổi với $0,
-      hay giữ script thật gọn rồi chuyển nhanh `fallback_to_agent=True`? Ghi rõ đánh đổi vào `harness/REPORT.md`.
+    """Chạy fast-path Playwright $0 (< 1s) khi biểu mẫu Tiền Sảnh khớp cấu trúc tĩnh v1;
+    tự động nhường quyền sang vòng lặp Agent (`fallback_to_agent=True`) khi cấu trúc DOM biến đổi.
     """
-    kiosk_btn = page.get_by_role("button", name="Trạm kiểm thẻ thành viên", exact=True)
-    if kiosk_btn.count() == 1:
-        kiosk_btn.click(timeout=2000)
+    try:
+        kiosk_btn = page.get_by_role("button", name="Trạm kiểm thẻ thành viên", exact=True)
+        if kiosk_btn.count() == 1 and kiosk_btn.is_visible():
+            kiosk_btn.click(timeout=2000)
+    except Exception:  # noqa: BLE001
+        # Nếu nút mở trạm không còn hoặc đã mở sẵn, tiếp tục kiểm tra 4 selector biểu mẫu
+        pass
 
-    required_selectors = ("#member-id", "#member-password", "#booking-ref", "#btn-checkin-submit")
-
-    # [Bước TODO 1.1]: Kiểm tra tính duy nhất & trạng thái hiển thị của từng selector trước khi thao tác;
-    # có thể bổ sung nhánh dò theo nhãn `<label>` an toàn nếu đội chọn mở rộng script $0.
-    if any(page.locator(sel).count() != 1 for sel in required_selectors):
+    missing = [sel for sel in _REQUIRED_V1_SELECTORS if not _selector_unique_and_visible(page, sel)]
+    if missing:
         return {
             "ok": False,
             "passed": False,
             "error_code": "NOT_FOUND",
             "fallback_to_agent": True,
-            "detail": f"Selector cứng không khớp ({required_selectors}) → chuyển sang vòng lặp Agent.",
+            "detail": f"Biểu mẫu không khớp cấu trúc tĩnh v1 (thiếu/ẩn: {missing}) → chuyển sang vòng lặp Agent.",
         }
 
-    page.fill("#member-id", str(credentials["member_id"]))
-    page.fill("#member-password", str(credentials["password"]))
-    page.fill("#booking-ref", str(credentials["booking_code"]))
-    page.click("#btn-checkin-submit")
+    try:
+        page.fill("#member-id", str(credentials["member_id"]), timeout=2500)
+        page.fill("#member-password", str(credentials["password"]), timeout=2500)
+        page.fill("#booking-ref", str(credentials["booking_code"]), timeout=2500)
+        page.click("#btn-checkin-submit", timeout=2500)
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "ok": False,
+            "passed": False,
+            "error_code": "EXEC_ERROR",
+            "fallback_to_agent": True,
+            "detail": f"Thao tác script v1 gặp lỗi ({type(exc).__name__}) → chuyển sang vòng lặp Agent.",
+        }
+
     return {
         "ok": True,
         "passed": True,
         "error_code": "OK",
         "fallback_to_agent": True,
-        "detail": "Bản nền đã gửi biểu mẫu Tiền Sảnh bằng script $0.",
+        "detail": "Đã hoàn tất Tiền Sảnh giao diện v1 bằng fast-path script $0.",
     }
