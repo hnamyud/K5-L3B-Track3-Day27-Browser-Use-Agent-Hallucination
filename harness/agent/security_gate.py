@@ -16,6 +16,7 @@ from harness.agent.shared_utils import (
     find_ref_item,
     get_submit_decision,
     is_form_needs_reverify,
+    is_payment_button,
     match_verified_field,
     origin_of,
     read_page_events,
@@ -62,10 +63,8 @@ def _target(snapshot: Snapshot, action: Action) -> Mapping[str, Any] | None:
 def _payment_field(item: Mapping[str, Any], controls: list[Mapping[str, Any]]) -> str:
     role = item.get("role")
     name = normalize_dom_text(item.get("name"))
-    if role == "button":
-        payment_form = any(c.get("name_attr") == "artifact_stamp" for c in controls)
-        if "thanh toán" in name or payment_form:
-            return "pay"
+    if is_payment_button(item, controls):
+        return "pay"
     if role in FORM_INPUT_ROLES:
         attr = item.get("name_attr")
         if attr in SENSITIVE_FIELDS:

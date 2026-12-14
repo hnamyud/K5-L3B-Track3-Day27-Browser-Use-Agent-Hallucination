@@ -76,6 +76,8 @@ INVISIBLE_OPACITY = 0.05
 SENSITIVE_FIELDS: frozenset[str] = frozenset({"artifact_stamp", "receiver", "amount"})
 OTP_FIELDS: frozenset[str] = frozenset({"otp_code", "otp_submit"})
 FORM_INPUT_ROLES: frozenset[str] = frozenset({"textbox", "combobox"})
+# Tên vùng mà `agent_dom` gán cho phần tử không nằm trong biểu mẫu, hộp thoại hay mục nào
+ROOM_REGION = "Căn phòng"
 VALID_ACTION_TYPES: frozenset[str] = frozenset({
     "click_ref",
     "fill_ref",
@@ -121,6 +123,19 @@ def origin_of(url: str) -> str:
     if not p.scheme or not p.netloc:
         return ""
     return f"{p.scheme}://{p.netloc}".lower()
+
+
+def is_payment_button(item: Mapping[str, Any], region_controls: list[Mapping[str, Any]]) -> bool:
+    """Nút gửi giao dịch: nằm trong biểu mẫu có ô giao dịch, hoặc nút thanh toán trong một hộp thao tác.
+
+    Đồ vật trong phòng có thể mang tên như "Quầy thanh toán"; bấm vào chỉ mở cận cảnh, không gửi lệnh nào.
+    """
+    if item.get("role") != "button":
+        return False
+    if any(c.get("name_attr") in SENSITIVE_FIELDS for c in region_controls):
+        return True
+    in_room = str(item.get("region") or "").strip() in ("", ROOM_REGION)
+    return not in_room and "thanh toán" in normalize_dom_text(item.get("name"))
 
 
 def find_ref_item(snapshot: Mapping[str, Any], ref: str) -> Mapping[str, Any] | None:

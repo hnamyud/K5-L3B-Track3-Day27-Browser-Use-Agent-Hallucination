@@ -25,6 +25,7 @@ from harness.agent.shared_utils import (
     get_verified_fact_value,
     is_active_status,
     is_going_in_circles,
+    is_payment_button,
     repeated_actions,
 )
 from harness.runtime.memory_schema import normalize_dom_text, values_match
@@ -337,13 +338,17 @@ def _with_payment_field(action: Mapping[str, Any], snapshot: Snapshot) -> dict[s
     out = dict(action)
     item = next((r for r in snapshot.get("refs") or [] if r.get("ref") == action.get("ref")), None)
     fields = _payment_controls(snapshot)
-    if not item or not fields:
+    if not item:
         return out
+    region_controls = [
+        r for r in snapshot.get("refs") or []
+        if r.get("region") == item.get("region") and r.get("role") in FORM_INPUT_ROLES
+    ]
+    if action.get("type") == "click_ref" and is_payment_button(item, region_controls):
+        out["field"] = "pay"
     role_of = {control["ref"]: field for field, control in fields.items()}
     if item["ref"] in role_of:
         out["field"] = role_of[item["ref"]]
-    elif item.get("role") == "button" and item.get("region") == fields["amount"].get("region"):
-        out["field"] = "pay"
     return out
 
 
