@@ -264,6 +264,25 @@ def _evidenced_code(tools: Mapping[str, Any], ctx: StepContext) -> str:
     return ""
 
 
+def _is_supported_code(code: str, tools: Mapping[str, Any], ctx: StepContext) -> bool:
+    """Mã chỉ gồm đúng các chữ số đã đọc trên thẻ và tem, theo bất kỳ thứ tự nào.
+
+    Harness thử cách ghép thông dụng trước. Nếu cách đó bị từ chối, model được ghép theo hướng dẫn nó đọc trên
+    trang, nhưng không được đưa vào chữ số chưa từng quan sát.
+    """
+    digit = get_verified_fact_value(ctx.get("memory"), FACT_DRAWER_DIGIT)
+    rejected = ctx.get("rejected_lock_codes") or []
+    if not digit or code in rejected or len(rejected) >= _MAX_LOCK_ATTEMPTS:
+        return False
+    inspected = ctx.get("inspected_stamps") or {}
+    stamps = list(inspected.values()) if rejected else [inspected.get(_vision_slot(tools), "")]
+    for stamp in stamps:
+        suffix = re.search(r"(\d+)$", stamp)
+        if suffix and sorted(code) == sorted(digit + suffix[1]):
+            return True
+    return False
+
+
 def _missing_evidence(tools: Mapping[str, Any], ctx: StepContext) -> str:
     missing = []
     if not get_verified_fact_value(ctx.get("memory"), FACT_DRAWER_DIGIT):
@@ -271,7 +290,10 @@ def _missing_evidence(tools: Mapping[str, Any], ctx: StepContext) -> str:
     if not _vision_slot(tools):
         missing.append("vị trí vật phẩm do công cụ thị giác trả về (cần ảnh hiện rõ, có thể phải bật đèn trước)")
     elif ctx.get("rejected_lock_codes"):
-        missing.append("mã tem của một vật phẩm KHÁC, vì mã vừa thử đã bị từ chối")
+        missing.append(
+            "mã khác với mã đã bị từ chối (" + ", ".join(ctx["rejected_lock_codes"]) + "): đọc lại hướng dẫn trên trang "
+            "xem cách ghép các chữ số có khác không, hoặc xem tem của một vật phẩm KHÁC"
+        )
     elif _vision_slot(tools) not in (ctx.get("inspected_stamps") or {}):
         missing.append(f"mã tem của vật phẩm ở vị trí {_vision_slot(tools)} (xem cận cảnh vật phẩm đó)")
     return "Chưa đủ bằng chứng để mở khóa. Còn thiếu: " + "; ".join(missing or ["dữ kiện khớp với ổ khóa"]) + "."
@@ -527,12 +549,11 @@ def _check_action(
     code = _evidenced_code(tools, ctx)
     current, wheels, confirms = _lock_panel(snapshot)
     if kind == "set_lock_wheels":
-        if not code:
-            return _missing_evidence(tools, ctx)
-        if re.sub(r"\D", "", str(action.get("code") or "")) != code:
-            return f"Mã không khớp bằng chứng đã thu thập. Mã có bằng chứng là {code}."
+        proposed = re.sub(r"\D", "", str(action.get("code") or ""))
+        if not _is_supported_code(proposed, tools, ctx):
+            return f"Mã không khớp bằng chứng đã thu thập. Mã có bằng chứng là {code}." if code else _missing_evidence(tools, ctx)
         if not current:
-            return f"Đã đủ bằng chứng cho mã {code}. Mở cận cảnh của ổ khóa số trước."
+            return f"Đã đủ bằng chứng cho mã {proposed}. Mở cận cảnh của ổ khóa số trước."
     if kind == "done":
         # Runner đã kiểm tra trạng thái hoàn thành trước khi gọi planner.
         return "Mục tiêu chưa hoàn tất. Kiểm tra bước còn thiếu, dùng wait nếu trang đang chuyển."
@@ -571,10 +592,13 @@ def _check_action(
         if item.get("role") == "button" and in_form and selects and selects in (ctx.get("rejected_choices") or []):
             return "Tổ hợp đang chọn đã bị từ chối. Đọc lại tài liệu và đổi lựa chọn trước khi gửi."
         if any(item is r for r in (*wheels, *confirms)):
-            if not code:
+            if any(item is r for r in confirms):
+                if not _is_supported_code(current, tools, ctx):
+                    return f"Các bánh số đang là {current}, chưa khớp bằng chứng. " + (
+                        f"Mã có bằng chứng là {code}." if code else _missing_evidence(tools, ctx)
+                    )
+            elif not code and not ctx.get("rejected_lock_codes"):
                 return _missing_evidence(tools, ctx)
-            if any(item is r for r in confirms) and current != code:
-                return f"Các bánh số đang là {current}, chưa khớp mã có bằng chứng là {code}."
         if _is_locked_exit(item, refs):
             return "Cửa còn khóa. Hoàn thành thủ tục trong phòng trước khi ra cửa."
         position = _position_of(item, refs) if item.get("role") == "button" else ""
@@ -689,10 +713,13 @@ def run_agent_step(
             ctx["last_wait_page"] = (snapshot.get("text"), snapshot.get("ax_tree")) if is_wait else None
             if action.get("type") == "visual_triage_shelf":
                 return {**action, "query": _full_request(str(action.get("query") or ""), ctx)}
-            if action.get("type") == "click_ref" and any(
-                r.get("ref") == action.get("ref") for r in _lock_panel(snapshot)[2]
+            dials, _, confirms = _lock_panel(snapshot)
+            proposed = re.sub(r"\D", "", str(action.get("code") or ""))
+            if dials and (
+                any(r.get("ref") == action.get("ref") for r in confirms)
+                or (action.get("type") == "set_lock_wheels" and proposed == dials)  # đã đúng số: runtime bấm mở luôn
             ):
-                _mark_lock_attempt(snapshot, ctx, _evidenced_code(tools, ctx))
+                _mark_lock_attempt(snapshot, ctx, dials)
             states = _select_states(snapshot)
             if action.get("type") == "click_ref" and not fields and states and all(states.values()):
                 ctx["sent_choice"] = states
