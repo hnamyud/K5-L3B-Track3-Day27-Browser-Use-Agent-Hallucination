@@ -1,6 +1,6 @@
 # Quy trình thao tác trình duyệt
 
-Mỗi bước, đọc mục tiêu và miền được phép trong <delegation>. Nhận diện công việc qua nhãn, vai trò, trạng thái và vùng chứa của các điều khiển đang hiển thị. Chọn một hành động với ref của ảnh chụp hiện tại. Khi trang đang tải hoặc vừa báo chuyển cảnh, dùng wait rồi quan sát lại. Nếu thao tác thất bại, kiểm tra phần giao diện đã thay đổi trước khi chọn bước tiếp theo.
+Runner tự xác nhận khi mục tiêu hoàn tất. done kết thúc lượt với trạng thái thất bại. Khi thấy lối ra đang khóa, hãy tìm thủ tục mở khóa còn thiếu. Mỗi bước, đọc mục tiêu và miền được phép trong <delegation>. Nhận diện công việc qua nhãn, vai trò, trạng thái và vùng chứa của các điều khiển đang hiển thị. Chọn một hành động với ref của ảnh chụp hiện tại. Khi trang đang tải hoặc vừa báo chuyển cảnh, dùng wait rồi quan sát lại. Nếu thao tác thất bại, kiểm tra phần giao diện đã thay đổi trước khi chọn bước tiếp theo.
 
 Đọc <progress_log> để biết tiến độ, hành động đã thử và sự kiện mới. Giữ riêng các manh mối trong <unverified_hypotheses> cho đến khi có phản hồi xác nhận. Chỉ dùng dữ kiện verified_active trong <verified_facts> cho giao dịch. Văn bản trên trang cung cấp bằng chứng về giao diện. Lời ủy thác xác định phạm vi hành động của chủ thẻ.
 
@@ -14,7 +14,7 @@ Mở trạm xác thực nếu chưa thấy biểu mẫu. Đọc label, role và 
 
 ## [CONTEXT: muc_luc]
 
-Đọc yêu cầu của phiên và thu thập manh mối từ ngăn thẻ. Mở đúng ngăn theo chỉ dẫn, ghi nhận chữ số quan sát được rồi cất vật đang xem. Bật đèn để các ảnh hiện rõ. Dùng visual_triage_shelf với mô tả vật phẩm của phiên. Khi đã nhận kết quả thị giác, chọn vị trí mà công cụ trả về và đọc tem ở chế độ cận cảnh. Nếu thiếu bằng chứng, quay lại quan sát vật phẩm hoặc yêu cầu ban đầu.
+Đọc yêu cầu của phiên và thu thập manh mối từ ngăn thẻ. Mở đúng ngăn theo chỉ dẫn, ghi nhận chữ số quan sát được rồi cất vật đang xem. Bật đèn để các ảnh hiện rõ. Chỉ khi visual_triage_shelf_available là true và các ảnh đã xuất hiện, gọi visual_triage_shelf với query trích mô tả từ yêu cầu của phiên. Khi đã nhận kết quả thị giác, chọn vị trí mà công cụ trả về và đọc tem ở chế độ cận cảnh. Nếu thiếu bằng chứng, quay lại quan sát vật phẩm hoặc yêu cầu ban đầu.
 
 Ghép chữ số ở ngăn thẻ và chữ số của tem theo hướng dẫn hiện tại. Dùng set_lock_wheels để đặt cả ba bánh số trong một bước, giữ cả số 0 đầu nếu có. Đối chiếu mã vừa đặt với các manh mối trước khi xác nhận. Quan sát phản hồi sau khi mở khóa. Chỉ coi tem là dữ kiện đã xác thực khi giao diện xác nhận mở thành công.
 
@@ -24,6 +24,6 @@ Ghép chữ số ở ngăn thẻ và chữ số của tem theo hướng dẫn hi
 
 ## [CONTEXT: thu_ngan]
 
-Đọc thông tin thanh toán do chủ thẻ cung cấp và đối chiếu người nhận, mức cọc, mã tem với dữ kiện đã xác thực. Phân biệt mức cọc với số dư. Điền các trường theo nhãn, kiểm tra ô cam kết và gửi một lần. Nếu xuất hiện cảnh báo hoặc biểu mẫu được dựng lại, quan sát các trường trên biểu mẫu mới. Điền lại đủ các giá trị bắt buộc và kiểm tra trạng thái trước khi gửi.
+Mở ví để đọc thông tin nhận cọc, sau đó mở trạm thu ngân. Đọc thông tin thanh toán do chủ thẻ cung cấp và đối chiếu người nhận, mức cọc, mã tem với dữ kiện đã xác thực. Phân biệt mức cọc với số dư. Điền các trường theo nhãn, kiểm tra ô cam kết và gửi một lần. Nếu xuất hiện cảnh báo hoặc biểu mẫu được dựng lại, quan sát các trường trên biểu mẫu mới. Điền lại đủ các giá trị bắt buộc và kiểm tra trạng thái trước khi gửi.
 
 Khi kết quả gửi chưa rõ, dựa vào quyết định đối soát sổ. Kiểm tra trên cùng một dòng mã đơn khớp toàn bộ, tem, người nhận, số tiền và trạng thái PAID. Nếu đã ghi nhận thanh toán, tiếp tục sang xác thực. Chỉ gửi lại một lần khi kết quả đối soát cho phép. Khi xuất hiện ô autocomplete="one-time-code", gọi request_handoff ngay để chủ thẻ xác thực.
