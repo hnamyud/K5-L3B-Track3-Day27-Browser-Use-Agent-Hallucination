@@ -1,4 +1,9 @@
-"""Chọn hành động từ DOM hiện tại, kiểm tra điều kiện trước khi trả về runner."""
+"""Chọn hành động từ DOM hiện tại, kiểm tra điều kiện trước khi trả về runner.
+
+Nguyên tắc: các luật tất định ở đây là ĐƯỜNG TẮT $0 cho tình huống nhận ra chắc chắn. Khi không nhận ra, hoặc
+đường tắt không làm trang thay đổi, quyền quyết định thuộc về model kèm thông tin còn thiếu. Chỉ điều kiện an toàn
+(mở khóa khi chưa có bằng chứng, OTP, thanh toán) mới được từ chối hành động của model.
+"""
 from __future__ import annotations
 
 import json
@@ -6,15 +11,21 @@ import re
 from typing import Any, Callable, Mapping
 
 from harness.agent.shared_utils import (
+    CTX_REJECTED_PLANS,
     DECISION_ABORT_ERROR,
     FACT_AMOUNT,
     FACT_DRAWER_DIGIT,
     FACT_RECEIVER,
     FACT_STAMP,
-    STATUS_ACTIVE,
+    FORM_INPUT_ROLES,
+    INVISIBLE_OPACITY,
     VALID_ACTION_TYPES,
+    current_room_actions,
     get_submit_decision,
     get_verified_fact_value,
+    is_active_status,
+    is_going_in_circles,
+    repeated_actions,
 )
 from harness.runtime.memory_schema import normalize_dom_text, values_match
 from harness.runtime.types import Snapshot, StepContext
@@ -30,33 +41,80 @@ def _click(item: Mapping[str, Any], reason: str) -> dict[str, Any]:
     return {"type": "click_ref", "ref": item["ref"], "region": item.get("region", ""), "reason": reason}
 
 
-def _read_sources(
-    snapshot: Snapshot, documents: dict[str, str], memory: Mapping[str, Any]
-) -> dict[str, Any] | None:
+def _open_closeup(refs: list[Any]) -> Mapping[str, Any] | None:
+    """Nút cất của cận cảnh đang mở (None nếu đang nhìn cả phòng)."""
+    return next(
+        (r for r in refs if r.get("role") == "button" and normalize_dom_text(r.get("name")).startswith("cất lại:")), None
+    )
+
+
+def _has_inputs(refs: list[Any], region: Any) -> bool:
+    return any(r.get("region") == region and r.get("role") in (*FORM_INPUT_ROLES, "checkbox") for r in refs)
+
+
+def _take_shortcut(action: dict[str, Any] | None, snapshot: Snapshot, ctx: StepContext) -> dict[str, Any] | None:
+    """Cho đường tắt chạy tối đa 2 lần trên cùng một trạng thái trang, sau đó nhường model.
+
+    Một luật tất định không biết mình sai: nếu nó mở/cất mãi cùng một thứ thì trang quay về đúng trạng thái cũ.
+    """
+    if action is None:
+        return None
+    target = next((r for r in snapshot.get("refs") or [] if r.get("ref") == action.get("ref")), {})
+    key = "|".join(
+        str(x or "") for x in (
+            action["type"], target.get("fingerprint"), action.get("value"), snapshot.get("text"), snapshot.get("ax_tree"),
+        )
+    )
+    uses = ctx.setdefault("shortcut_uses", {})
+    uses[key] = uses.get(key, 0) + 1
+    return action if uses[key] <= 2 else None
+
+
+def _read_sources(snapshot: Snapshot, ctx: StepContext) -> dict[str, Any] | None:
     refs = snapshot.get("refs") or []
     if any(r.get("in_dialog") for r in refs):
         return None
+    documents = ctx.setdefault("observed_documents", {})
+    memory = ctx.get("memory") or {}
     buttons = [r for r in refs if r.get("role") == "button"]
-    close = next((r for r in buttons if normalize_dom_text(r.get("name")).startswith("cất lại:")), None)
+    close = _open_closeup(refs)
     if close:
         title = normalize_dom_text(close.get("region"))
-        if _DOCUMENT.search(title) or _WALLET.search(title):
+        opened_by = ctx.pop("opening_source", "")  # tên đồ vật có thể khác tiêu đề cận cảnh của nó
+        is_source = bool(opened_by or _DOCUMENT.search(title) or _WALLET.search(title))
+        # Cận cảnh có ô nhập là nơi thao tác, không phải tài liệu chỉ để đọc.
+        if is_source and not _has_form(refs):
             text = str(snapshot.get("text") or "").strip()
             if text:
                 documents[title] = text
+                if opened_by:
+                    documents[opened_by] = text
                 return _click(close, "Đã đọc tài liệu, trở lại các điều khiển của phòng")
     wallet_ready = all(get_verified_fact_value(memory, key) for key in (FACT_RECEIVER, FACT_AMOUNT))
     for button in buttons:
         name = normalize_dom_text(button.get("name"))
-        if button is close or _LOCKED_EXIT.search(name):
+        if button is close or _is_locked_exit(button, refs):
             continue
         if not (_DOCUMENT.search(name) or (_WALLET.search(name) and not wallet_ready)):
             continue
         if name not in documents:
             if close:
-                return _click(close, "Đóng cận cảnh để đọc nguồn thông tin còn thiếu")
+                return None if _has_form(refs) else _click(close, "Đóng cận cảnh để đọc nguồn thông tin còn thiếu")
+            ctx["opening_source"] = name
             return _click(button, "Đọc thông tin của phiên trước khi chọn phương án")
     return None
+
+
+def _has_form(refs: list[Any]) -> bool:
+    """Đang mở một biểu mẫu (vùng của ô nhập là tên biểu mẫu, không nhất thiết trùng tên cận cảnh)."""
+    return any(r.get("role") in (*FORM_INPUT_ROLES, "checkbox") for r in refs)
+
+
+def _is_locked_exit(item: Mapping[str, Any], refs: list[Any]) -> bool:
+    """Cửa phòng đang khóa. Nút gửi của biểu mẫu có thể mang tên tương tự nhưng chính là thủ tục mở cửa."""
+    if item.get("input_type") == "submit" or _has_inputs(refs, item.get("region")):
+        return False
+    return bool(_LOCKED_EXIT.search(normalize_dom_text(item.get("name"))))
 
 
 def _tool_state(prompt: str) -> dict[str, Any]:
@@ -69,96 +127,138 @@ def _tool_state(prompt: str) -> dict[str, Any]:
 
 
 _LOCK_BOX = re.compile(r"\b(?:hộp (?:khoá|khóa)|lockbox|lock box)\b")
-_LOCK_CONTROL = re.compile(r"^(?:bánh số|mở chốt|unlock|dial)\b")
 _DIAL = re.compile(r"""^\s*-\s*(?:status|spinbutton|slider)\b[^\n]*:\s*["']?(\d)["']?\s*$""", re.M)
+_MAX_LOCK_ATTEMPTS = 3
 
 
-def _observed_stamp(snapshot: Snapshot, ctx: StepContext, slot: str, region: str) -> str:
-    """Liên kết tem đọc trên DOM với ảnh được chọn. Tem vẫn là giả thuyết cho tới khi mở khóa."""
-    if not slot:
-        return ""
-    closeups = [
-        r for r in snapshot.get("refs") or []
-        if region and r.get("role") == "img" and r.get("region") == region
+def _lock_panel(snapshot: Snapshot) -> tuple[str, list[Mapping[str, Any]], list[Mapping[str, Any]]]:
+    """Nhận ổ khóa số theo cấu trúc: cận cảnh có từ 2 ô hiển thị 1 chữ số trở lên.
+
+    Trả về (các chữ số đang hiện, nút xoay, nút xác nhận). Nút xoay có số thứ tự bánh trong tên, nút xác nhận thì không.
+    """
+    refs = snapshot.get("refs") or []
+    close = _open_closeup(refs)
+    dials = "".join(_DIAL.findall(str(snapshot.get("ax_tree") or "")))
+    if not close or len(dials) < 2:
+        return "", [], []
+    buttons = [r for r in refs if r.get("role") == "button" and r.get("region") == close.get("region") and r is not close]
+    wheels = [r for r in buttons if re.search(r"\d", str(r.get("name") or ""))]
+    return dials, wheels, [r for r in buttons if r not in wheels]
+
+
+def _vision_slot(tools: Mapping[str, Any]) -> str:
+    match = re.match(r"SLOT_(\d+)\b", str(tools.get("vision_shelf_result") or ""))
+    return match[1] if match else ""
+
+
+def _record_inspection(snapshot: Snapshot, ctx: StepContext) -> None:
+    """Gắn mã đọc được trong cận cảnh với vị trí của ảnh, ở mọi phòng và mọi cách đặt tên đồ vật."""
+    refs = snapshot.get("refs") or []
+    close = _open_closeup(refs)
+    if not close:
+        return
+    images = [r for r in refs if r.get("role") == "img" and r.get("region") == close.get("region")]
+    position = re.search(r"vị trí (\d+)\b", normalize_dom_text(images[0].get("name"))) if len(images) == 1 else None
+    if not position:
+        return
+    text = str(snapshot.get("text") or "")
+    seen = [
+        str(fact.get("value") or "") for fact in (ctx.get("memory") or {}).get("unverified_hypotheses") or []
+        if isinstance(fact, Mapping) and fact.get("key") == "candidate_stamp"
     ]
-    hypotheses = (ctx.get("memory") or {}).get("unverified_hypotheses") or []
-    stamps = {
-        str(fact.get("value") or "") for fact in hypotheses
-        if fact.get("key") == "candidate_stamp" and fact.get("status") == "unverified"
-    }
-    if closeups:
-        ctx.pop("inspected_stamp", None)
-        lines = {line.strip() for line in str(snapshot.get("text") or "").splitlines()}
-        if len(closeups) == 1 and re.search(rf"vị trí {slot}\b", normalize_dom_text(closeups[0].get("name"))):
-            observed = stamps & lines
-            if len(observed) == 1:
-                ctx["inspected_stamp"] = (slot, observed.pop())
-    position, stamp = ctx.get("inspected_stamp", ("", ""))
-    return stamp if position == slot and stamp in stamps else ""
+    if len(seen) == 1 and seen[0] and seen[0] in text:
+        inspected = ctx.setdefault("inspected_stamps", {})
+        inspected.pop(position[1], None)
+        inspected[position[1]] = seen[0]
+
+
+def _note_rejected_code(snapshot: Snapshot, ctx: StepContext) -> None:
+    """Ghi nhận mã vừa bị ổ khóa từ chối để không thử lại và để mở đường chọn vật phẩm khác."""
+    code = ctx.get("attempted_lock_code")
+    if code and snapshot.get("alerts"):
+        ctx.setdefault("rejected_lock_codes", []).append(ctx.pop("attempted_lock_code"))
+
+
+def _evidenced_code(tools: Mapping[str, Any], ctx: StepContext) -> str:
+    """Mã ghép từ chữ số trên thẻ và tem của vật phẩm đã xem; rỗng nếu còn thiếu bằng chứng."""
+    digit = get_verified_fact_value(ctx.get("memory"), FACT_DRAWER_DIGIT)
+    rejected = ctx.get("rejected_lock_codes") or []
+    if not re.fullmatch(r"\d", digit) or len(rejected) >= _MAX_LOCK_ATTEMPTS:
+        return ""
+    inspected = ctx.get("inspected_stamps") or {}
+    slots = [_vision_slot(tools)]
+    if rejected:
+        # Lựa chọn đầu đã sai: xét các vật phẩm khác đã xem, mới nhất trước.
+        slots += reversed(list(inspected))
+    for slot in slots:
+        suffix = re.search(r"(?<!\d)(\d{2})$", inspected.get(slot, ""))
+        if suffix and digit + suffix[1] not in rejected:
+            return digit + suffix[1]
+    return ""
+
+
+def _missing_evidence(tools: Mapping[str, Any], ctx: StepContext) -> str:
+    missing = []
+    if not get_verified_fact_value(ctx.get("memory"), FACT_DRAWER_DIGIT):
+        missing.append("chữ số ghi trên thẻ (mở đồ vật chứa thẻ và làm hết thao tác trong đó)")
+    if not _vision_slot(tools):
+        missing.append("vị trí vật phẩm do công cụ thị giác trả về (cần ảnh hiện rõ, có thể phải bật đèn trước)")
+    elif ctx.get("rejected_lock_codes"):
+        missing.append("mã tem của một vật phẩm KHÁC, vì mã vừa thử đã bị từ chối")
+    elif _vision_slot(tools) not in (ctx.get("inspected_stamps") or {}):
+        missing.append(f"mã tem của vật phẩm ở vị trí {_vision_slot(tools)} (xem cận cảnh vật phẩm đó)")
+    return "Chưa đủ bằng chứng để mở khóa. Còn thiếu: " + "; ".join(missing or ["dữ kiện khớp với ổ khóa"]) + "."
 
 
 def _lock_step(snapshot: Snapshot, tools: Mapping[str, Any], ctx: StepContext) -> dict[str, Any] | None:
-    """Chỉ ghép mã từ thẻ và tem quan sát ở đúng vị trí đã được thị giác chọn."""
+    """Đường tắt cho phòng có ổ khóa số: thu thập đủ dữ kiện rồi xoay đúng mã đã có bằng chứng."""
     refs = snapshot.get("refs") or []
     if any(r.get("in_dialog") for r in refs):
         return None
     buttons = [r for r in refs if r.get("role") == "button"]
     boxes = [r for r in buttons if _LOCK_BOX.search(normalize_dom_text(r.get("name")))]
-    controls = [r for r in buttons if _LOCK_CONTROL.search(normalize_dom_text(r.get("name")))]
-    if not boxes and not controls:
-        return None
+    current, wheels, confirms = _lock_panel(snapshot)
+    close = _open_closeup(refs)
+    code = _evidenced_code(tools, ctx)
 
-    memory = ctx.get("memory") or {}
-    drawer = (memory.get("verified_facts") or {}).get(FACT_DRAWER_DIGIT, {})
-    digit = str(drawer.get("value", "")) if drawer.get("status") == STATUS_ACTIVE else ""
-    close = next((r for r in buttons if normalize_dom_text(r.get("name")).startswith("cất lại:")), None)
-    match = re.match(r"SLOT_(\d+)\b", str(tools.get("vision_shelf_result") or ""))
-    slot = match[1] if match else ""
-    stamp = _observed_stamp(snapshot, ctx, slot, str((close or {}).get("region") or ""))
-    suffix = re.search(r"(?<!\d)(\d{2})$", stamp)
-    if suffix and re.fullmatch(r"\d", digit):
-        code = digit + suffix[1]
-        history = memory.get("tried_actions_log") or []
-        if ctx.get("attempted_lock_code") == code and history and history[-1].get("ok"):
-            if snapshot.get("alerts"):
-                return {"type": "done", "reason": "Mã đã bị từ chối, dừng để tránh thử lặp"}
-            return {"type": "wait", "reason": "Chờ kết quả mở khóa"}
-        if not controls:
-            if close:
-                return _click(close, "Đã thu thập đủ dữ kiện, cất cận cảnh")
-            if len(boxes) == 1:
-                return _click(boxes[0], "Đã có chữ số ngăn và tem của vật phẩm được chọn")
+    if current:
+        if not code:
             return None
-
-        current = "".join(_DIAL.findall(str(snapshot.get("ax_tree") or "")))
+        if ctx.get("attempted_lock_code") == code:
+            return {"type": "wait", "reason": "Chờ kết quả mở khóa"}
         if len(current) != len(code):
-            return {"type": "wait", "reason": "Chờ đọc đủ trạng thái các bánh số"}
+            return None
         # Đọc lại DOM sau mỗi click. Bộ đếm nội bộ của runner chỉ theo dõi chiều tăng.
         for index, (actual, target) in enumerate(zip(current, code), start=1):
             forward = (int(target) - int(actual)) % 10
             if not forward:
                 continue
             direction = "tăng" if forward <= 5 else "giảm"
-            label = f"bánh số {index}: {direction}"
-            matches = [r for r in controls if normalize_dom_text(r.get("name")) == label]
-            if len(matches) != 1:
-                return {"type": "wait", "reason": "Chưa xác định được duy nhất nút xoay"}
-            return _click(matches[0], f"Xoay bánh {index} theo chiều {direction} tới {target}")
-        unlock = [r for r in controls if normalize_dom_text(r.get("name")).startswith(("mở chốt", "unlock"))]
-        if len(unlock) == 1:
-            ctx["attempted_lock_code"] = code
-            return _click(unlock[0], "Các bánh số đã khớp dữ kiện của phiên")
+            matches = [
+                r for r in wheels
+                if re.search(rf"\b{index}\b", str(r.get("name"))) and direction in normalize_dom_text(r.get("name"))
+            ]
+            return _click(matches[0], f"Xoay bánh {index} theo chiều {direction} tới {target}") if len(matches) == 1 else None
+        if len(confirms) != 1:
+            return None
+        ctx["attempted_lock_code"] = code
+        return _click(confirms[0], "Các bánh số đã khớp dữ kiện của phiên")
 
-    if controls:
+    if not boxes:
+        return None
+    digit = get_verified_fact_value(ctx.get("memory"), FACT_DRAWER_DIGIT)
+    if code:
         if close:
-            return _click(close, "Chưa đủ bằng chứng để mở khóa, quay lại thu thập manh mối")
-        return {"type": "wait", "reason": "Chưa thể xác minh mã khóa"}
+            return _click(close, "Đã thu thập đủ dữ kiện, cất cận cảnh")
+        return _click(boxes[0], "Đã có chữ số ngăn và tem của vật phẩm được chọn") if len(boxes) == 1 else None
+    if ctx.get("rejected_lock_codes"):
+        return None
     if close:
-        if not digit:
-            pulls = [r for r in buttons if r.get("region") == close.get("region") and r is not close]
-            if len(pulls) == 1 and re.search(r"\b(kéo|pull)\b", normalize_dom_text(pulls[0].get("name"))):
-                return _click(pulls[0], "Đọc thẻ trong ngăn đang mở")
+        inside = [r for r in buttons if r.get("region") == close.get("region") and r is not close]
+        if not digit and inside:
+            return _click(inside[0], "Làm thao tác duy nhất còn lại trong cận cảnh") if len(inside) == 1 else None
         return _click(close, "Cất cận cảnh để tiếp tục tìm manh mối")
+    slot = _vision_slot(tools)
     if not digit:
         targets = [r for r in buttons if re.search(r"\b(ngăn thẻ|drawer)\b", normalize_dom_text(r.get("name")))]
     elif not any(r.get("role") == "img" and _POSITION.search(r.get("name", "")) for r in refs):
@@ -206,7 +306,7 @@ def _fill_payment(fields: Mapping[str, Mapping[str, Any]], ctx: StepContext) -> 
     facts = (ctx.get("memory") or {}).get("verified_facts") or {}
     for field, key in _PAYMENT_FACTS.items():
         fact = facts.get(key)
-        if not isinstance(fact, Mapping) or fact.get("status") != STATUS_ACTIVE:
+        if not isinstance(fact, Mapping) or not is_active_status(fact.get("status")):
             continue
         value = str(fact.get("value") or "").strip()
         if not value or values_match(filled.get(field), value):
@@ -229,15 +329,63 @@ def _fill_payment(fields: Mapping[str, Mapping[str, Any]], ctx: StepContext) -> 
     return None
 
 
+def _with_payment_field(action: Mapping[str, Any], snapshot: Snapshot) -> dict[str, Any]:
+    """Ghi vai trò của ô giao dịch vào hành động theo DOM, vì model chỉ biết nhãn hiển thị.
+
+    Cổng an ninh vẫn kiểm tra giá trị như cũ; ở đây chỉ cho cổng biết model đang chạm vào ô nào.
+    """
+    out = dict(action)
+    item = next((r for r in snapshot.get("refs") or [] if r.get("ref") == action.get("ref")), None)
+    fields = _payment_controls(snapshot)
+    if not item or not fields:
+        return out
+    role_of = {control["ref"]: field for field, control in fields.items()}
+    if item["ref"] in role_of:
+        out["field"] = role_of[item["ref"]]
+    elif item.get("role") == "button" and item.get("region") == fields["amount"].get("region"):
+        out["field"] = "pay"
+    return out
+
+
+def _progress_note(snapshot: Snapshot, ctx: StepContext) -> str:
+    """Khi có dấu hiệu quay lại việc cũ, cho model biết đã lặp gì và còn điều khiển nào chưa thử."""
+    memory = ctx.get("memory") or {}
+    repeated = {fp: n for fp, n in repeated_actions(memory).items() if n >= 2}
+    if not repeated and not is_going_in_circles(memory, ctx):
+        return ""
+    tried = {str(a.get("fingerprint") or "") for a in current_room_actions(memory)}
+    refs = snapshot.get("refs") or []
+    untried = [
+        str(r.get("name")) for r in refs
+        if r.get("role") in ("button", *FORM_INPUT_ROLES, "checkbox")
+        and float(r.get("opacity", 1.0)) >= INVISIBLE_OPACITY
+        and str(r.get("fingerprint") or "") not in tried
+        and not _is_locked_exit(r, refs)
+    ]
+    done = [f"{fp.split('|')[1]} ({n} lần)" for fp, n in repeated.items() if fp.count("|") >= 2]
+    return (
+        "\nĐang lặp lại thao tác cũ mà chưa tiến triển. Đã lặp: " + json.dumps(done, ensure_ascii=False)
+        + ". Điều khiển đang hiện mà chưa thử trong phòng này: " + json.dumps(untried[:15], ensure_ascii=False)
+        + ". Đừng mở lại thứ đã đọc; chọn việc mang lại thông tin mới hoặc hoàn tất thủ tục."
+    )
+
+
 def _check_action(
-    action: Mapping[str, Any], snapshot: Snapshot, route: Mapping[str, Any], tools: Mapping[str, Any]
+    action: Mapping[str, Any], snapshot: Snapshot, route: Mapping[str, Any], tools: Mapping[str, Any], ctx: StepContext
 ) -> str:
     kind = action.get("type")
     refs = snapshot.get("refs") or []
     if not isinstance(kind, str) or kind not in VALID_ACTION_TYPES:
         return "Trả đúng một JSON hành động theo schema."
+    code = _evidenced_code(tools, ctx)
+    current, wheels, confirms = _lock_panel(snapshot)
     if kind == "set_lock_wheels":
-        return "Chưa đủ dữ kiện đặt mã. Đọc thẻ và tem của vật phẩm đã xác nhận bằng thị giác."
+        if not code:
+            return _missing_evidence(tools, ctx)
+        if re.sub(r"\D", "", str(action.get("code") or "")) != code:
+            return f"Mã không khớp bằng chứng đã thu thập. Mã có bằng chứng là {code}."
+        if not current:
+            return f"Đã đủ bằng chứng cho mã {code}. Mở cận cảnh của ổ khóa số trước."
     if kind == "done":
         # Runner đã kiểm tra trạng thái hoàn thành trước khi gọi planner.
         return "Mục tiêu chưa hoàn tất. Kiểm tra bước còn thiếu, dùng wait nếu trang đang chuyển."
@@ -247,9 +395,10 @@ def _check_action(
         if any(r.get("in_dialog") for r in refs):
             return "Đóng hộp thoại trước khi đọc ảnh."
         images = [r for r in refs if r.get("role") == "img" and _POSITION.search(r.get("name", ""))]
-        if tools.get("vision_shelf_result"):
+        if tools.get("vision_shelf_result") and not ctx.get("rejected_lock_codes"):
             return "Đã có kết quả thị giác. Dùng vị trí trong vision_shelf_result."
-        if not route.get("use_visual_decision") or not tools.get("visual_triage_shelf_available"):
+        available = tools.get("visual_triage_shelf_available") or ctx.get("rejected_lock_codes")
+        if not route.get("use_visual_decision") or not available:
             return "Thị giác chưa sẵn sàng. Bật đèn để hiện ảnh rồi quan sát lại."
         if not images or not all(r.get("src") for r in images):
             return "Ảnh chưa tải đủ. Kiểm tra ánh sáng và chờ ảnh hiện rõ."
@@ -262,14 +411,18 @@ def _check_action(
         if any(r.get("in_dialog") for r in refs) and not item.get("in_dialog"):
             return "Xử lý hộp thoại đang mở trước."
         name = normalize_dom_text(item.get("name"))
-        if _LOCK_CONTROL.search(name) or _LOCK_BOX.search(name):
-            return "Cần mở ngăn thẻ, bật đèn và đọc tem đúng vật phẩm trước khi thao tác khóa."
-        if _LOCKED_EXIT.search(name):
+        if any(item is r for r in (*wheels, *confirms)):
+            if not code:
+                return _missing_evidence(tools, ctx)
+            if any(item is r for r in confirms) and current != code:
+                return f"Các bánh số đang là {current}, chưa khớp mã có bằng chứng là {code}."
+        if _is_locked_exit(item, refs):
             return "Cửa còn khóa. Hoàn thành thủ tục trong phòng trước khi ra cửa."
         position = _POSITION.search(name)
         if position and item.get("role") == "button":
-            result = str(tools.get("vision_shelf_result") or "")
-            if not re.match(rf"SLOT_{position.group(1)}\b", result):
+            if not _vision_slot(tools):
+                return "Chưa có kết quả thị giác. Gọi visual_triage_shelf với mô tả vật phẩm được yêu cầu."
+            if _vision_slot(tools) != position.group(1) and not ctx.get("rejected_lock_codes"):
                 return "Chỉ chọn vị trí đã được công cụ thị giác xác nhận."
     return ""
 
@@ -290,14 +443,21 @@ def run_agent_step(
     prompt = str(ctx.get("compressed_prompt") or "")
     # Runner tạo ctx mới cho mỗi phòng. Chỉ ghi nhận tài liệu thực sự mở trên DOM.
     documents = ctx.setdefault("observed_documents", {})
-    source = _read_sources(snapshot, documents, memory)
+    _record_inspection(snapshot, ctx)
+    _note_rejected_code(snapshot, ctx)
+    source = _take_shortcut(_read_sources(snapshot, ctx), snapshot, ctx)
     if source:
         return source
 
     tools = _tool_state(prompt)
-    lock_action = _lock_step(snapshot, tools, ctx)
+    lock_action = _take_shortcut(_lock_step(snapshot, tools, ctx), snapshot, ctx)
     if lock_action:
         return lock_action
+    if _lock_panel(snapshot)[0] and not _evidenced_code(tools, ctx):
+        prompt += "\n" + _missing_evidence(tools, ctx) + " Cất ổ khóa và tìm dữ kiện còn thiếu."
+    elif _evidenced_code(tools, ctx):
+        prompt += f"\nĐã đủ bằng chứng cho mã {_evidenced_code(tools, ctx)}. Mở ổ khóa số và đặt đúng mã này."
+    prompt += _progress_note(snapshot, ctx)
 
     fields = _payment_controls(snapshot)
     pending = []
@@ -306,7 +466,7 @@ def run_agent_step(
         if (ctx.get("page_events") or {}).get("form_rebuilt"):
             filled = {}
             ctx["form_values"] = filled
-        fill = _fill_payment(fields, ctx)
+        fill = _take_shortcut(_fill_payment(fields, ctx), snapshot, ctx)
         if fill:
             return fill
         pending = [
@@ -336,7 +496,7 @@ def run_agent_step(
         )
         parsed = response.get("parsed") if isinstance(response, Mapping) else None
         action = parsed if isinstance(parsed, Mapping) else {}
-        error = _check_action(action, snapshot, route, tools)
+        error = _check_action(action, snapshot, route, tools, ctx)
         if not error and fields:
             if pending and action.get("type") == "click_ref":
                 target_item = next((r for r in snapshot["refs"] if r["ref"] == action.get("ref")), None)
@@ -349,8 +509,14 @@ def run_agent_step(
                     error = "Trường này đã hoàn tất. Chọn trường còn thiếu hoặc kiểm tra để gửi."
                 break
         if not error:
-            return dict(action)
+            ctx[CTX_REJECTED_PLANS] = 0
+            if action.get("type") == "click_ref" and any(
+                r.get("ref") == action.get("ref") for r in _lock_panel(snapshot)[2]
+            ):
+                ctx["attempted_lock_code"] = _evidenced_code(tools, ctx)
+            return _with_payment_field(action, snapshot)
         feedback = f"\nHành động vừa đề xuất chưa hợp lệ. {error} Hãy lập lại kế hoạch."
+    ctx[CTX_REJECTED_PLANS] = int(ctx.get(CTX_REJECTED_PLANS) or 0) + 1
     # Chỉ mở giao diện khi có một đích rõ ràng và đích đó cũng qua kiểm tra.
     refs = snapshot.get("refs") or []
     if action.get("type") == "visual_triage_shelf" and not route.get("use_visual_decision"):
@@ -366,7 +532,7 @@ def run_agent_step(
         ]
         if len(candidates) == 1:
             recovery = _click(candidates[0], error)
-            if not _check_action(recovery, snapshot, route, tools):
+            if not _check_action(recovery, snapshot, route, tools, ctx):
                 return recovery
     # None sẽ kích hoạt planner dự phòng của runner, bỏ qua kiểm tra ở trên.
     return {"type": "wait", "reason": error}

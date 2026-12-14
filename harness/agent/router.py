@@ -11,6 +11,7 @@ from harness.agent.shared_utils import (
     CONTEXT_THU_NGAN,
     CONTEXT_TIEN_SANH,
     INVISIBLE_OPACITY,
+    is_going_in_circles,
 )
 from harness.runtime.memory_schema import normalize_dom_text
 from harness.runtime.types import ModelRoute, Snapshot, StepContext
@@ -22,12 +23,17 @@ class _Tier(NamedTuple):
     max_tokens: int
 
 
-# Các bậc model, từ rẻ tới đắt. Trần token gồm cả phần suy luận.
-_TIER_SIMPLE = _Tier("gemini-2.5-flash-lite", "none", 450)   # đọc nhãn, mở/cất đồ vật, kệ ảnh, OTP
-_TIER_LOGIN = _Tier("gemini-3.1-flash-lite", "none", 500)    # biểu mẫu đăng nhập đã đổi HTML
-_TIER_RULES = _Tier("gemini-3.1-flash-lite", "low", 700)     # chọn phương án theo quy chế
-_TIER_CAREFUL = _Tier("gemini-3.5-flash-lite", "low", 700)   # biểu mẫu tiền, đối soát, vừa gặp lỗi
-_TIER_ESCALATED = _Tier("gemini-3.8-flash", "medium", 1000)  # lỗi lặp lại nhiều lần
+# Các bậc theo độ khó của QUYẾT ĐỊNH, không theo độ khó của cú bấm: chọn việc kế tiếp trong một phòng chưa biết
+# khó hơn nhiều so với đóng hộp thoại. Trần token gồm cả phần suy luận và chỉ tốn tiền khi model dùng tới.
+_TIER_SIMPLE = _Tier("gemini-2.5-flash-lite", "none", 600)   # chỉ có một việc hợp lý (hộp thoại, bàn giao OTP)
+_TIER_FORM = _Tier("gemini-3.1-flash-lite", "none", 800)     # ghép giá trị đã cho vào đúng nhãn
+_TIER_REASON = _Tier("gemini-3.5-flash-lite", "low", 1500)   # tìm đường, đối chiếu quy chế, biểu mẫu tiền
+_TIER_STRONG = _Tier("gemini-3.8-flash", "medium", 3000)     # lỗi lặp lại hoặc đang đi vòng
+
+# Đi vòng thì leo thang, nhưng luôn chừa tiền cho các phòng sau của cùng lượt chạy
+_STRONG_STEPS_PER_ROOM = 8
+_MIN_BUDGET_FOR_STRONG_USD = 0.12
+_CTX_STRONG_STEPS = "strong_model_steps"
 
 _MIN_SHELF_IMAGES = 4
 _MIN_DESCRIPTIVE_WORDS = 4
@@ -53,6 +59,12 @@ def _count(raw: Any) -> int:
         return int(raw or 0)
     except (TypeError, ValueError):
         return 0
+
+
+def _can_escalate(ctx: Mapping[str, Any]) -> bool:
+    budget = ctx.get("budget_remaining_usd")
+    has_budget = budget is None or float(budget) >= _MIN_BUDGET_FOR_STRONG_USD
+    return has_budget and _count(ctx.get(_CTX_STRONG_STEPS)) < _STRONG_STEPS_PER_ROOM
 
 
 def _visible_refs(snapshot: Mapping[str, Any]) -> list[Mapping[str, Any]]:
@@ -144,22 +156,29 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
         context_id = _context_from_hints(refs)
 
     # --- bậc model
+    circling = is_going_in_circles(ctx.get("memory"), ctx)
     if failures >= 3 or (upgrade_requested and failures >= 2):
-        tier, reason, context_id = _TIER_ESCALATED, "lỗi lặp lại: leo thang model và nạp toàn bộ SKILL.md", None
-    elif failures == 2 or upgrade_requested:
-        tier, reason = _TIER_CAREFUL, "lỗi 2 lần liên tiếp hoặc model yêu cầu nâng bậc"
+        tier, reason, context_id = _TIER_STRONG, "lỗi lặp lại: leo thang model và nạp toàn bộ SKILL.md", None
     elif has_otp:
         tier, reason = _TIER_SIMPLE, "ô mã xác thực của chủ thẻ: chỉ cần bàn giao"
-    elif has_error or submitted or is_payment_form or has_ledger:
-        tier, reason = _TIER_CAREFUL, "biểu mẫu tiền, đối soát sổ hoặc trang đang báo lỗi"
-    elif has_password:
-        tier, reason = _TIER_LOGIN, "biểu mẫu đăng nhập"
-    elif is_rules_panel and not needs_vision:
-        tier, reason = _TIER_RULES, "chọn phương án theo quy chế"
+    elif circling and _can_escalate(ctx):
+        tier, reason, context_id = _TIER_STRONG, "đang đi vòng: leo thang model và nạp toàn bộ SKILL.md", None
+        if isinstance(ctx, dict):
+            ctx[_CTX_STRONG_STEPS] = _count(ctx.get(_CTX_STRONG_STEPS)) + 1
+    elif circling or failures == 2 or upgrade_requested:
+        tier, reason = _TIER_REASON, "có dấu hiệu bế tắc"
+    elif any(r.get("in_dialog") for r in refs):
+        tier, reason = _TIER_SIMPLE, "hộp thoại chặn trang: chỉ cần xử lý hộp thoại"
+    elif has_password and not has_error:
+        tier, reason = _TIER_FORM, "biểu mẫu đăng nhập"
     elif needs_vision:
-        tier, reason = _TIER_SIMPLE, "kệ ảnh không có mô tả chữ: bật công cụ thị giác"
+        tier, reason = _TIER_REASON, "kệ ảnh không có mô tả chữ: bật công cụ thị giác"
+    elif has_error or submitted or is_payment_form or has_ledger:
+        tier, reason = _TIER_REASON, "biểu mẫu tiền, đối soát sổ hoặc trang đang báo lỗi"
+    elif is_rules_panel:
+        tier, reason = _TIER_REASON, "chọn phương án theo quy chế"
     else:
-        tier, reason = _TIER_SIMPLE, "bước đọc hoặc mở/cất đồ vật đơn giản"
+        tier, reason = _TIER_REASON, "chọn việc kế tiếp trong phòng"
 
     return {
         "model": tier.model,

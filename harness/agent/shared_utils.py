@@ -329,6 +329,45 @@ def match_verified_field(
     return values_match(value, expected)
 
 
+# ============================================================================ 6. Phát hiện đi vòng (TV2 router.py <-> TV3 agent_loop.py)
+CTX_REJECTED_PLANS = "rejected_plan_streak"  # số bước liên tiếp model chỉ đề xuất hành động không hợp lệ
+_CIRCLE_WINDOW = 12
+_CIRCLE_REPEATS = 3
+
+
+def current_room_actions(memory: Mapping[str, Any] | None) -> list[Mapping[str, Any]]:
+    """Các hành động đã ghi trong phòng hiện tại (runtime đếm bước lại từ đầu khi sang phòng mới)."""
+    raw = memory.get("tried_actions_log") if isinstance(memory, Mapping) else None
+    log = [a for a in raw or [] if isinstance(a, Mapping)]
+    start = len(log)
+    while start > 0 and (start == len(log) or int(log[start - 1].get("step") or 0) <= int(log[start].get("step") or 0)):
+        start -= 1
+    return log[start:]
+
+
+def repeated_actions(memory: Mapping[str, Any] | None) -> dict[str, int]:
+    """Số lần quay lại từng thao tác trong các bước gần đây của phòng.
+
+    Bấm liên tiếp một nút (như xoay bánh số) là một lượt tiến triển nên chỉ tính một lần. Điền lại cùng một ô
+    hoặc lặp thao tác bị từ chối thì tính đủ từng lần.
+    """
+    counts: dict[str, int] = {}
+    previous = ""
+    for a in current_room_actions(memory)[-_CIRCLE_WINDOW:]:
+        key = str(a.get("fingerprint") or "")
+        is_streak = key == previous and a.get("ok") and a.get("action_type") == "click_ref"
+        if key and not is_streak:
+            counts[key] = counts.get(key, 0) + 1
+        previous = key
+    return counts
+
+
+def is_going_in_circles(memory: Mapping[str, Any] | None, ctx: Mapping[str, Any] | None = None) -> bool:
+    """True khi agent lặp lại thao tác cũ, hoặc model liên tục đề xuất hành động không hợp lệ."""
+    rejected = int((ctx or {}).get(CTX_REJECTED_PLANS) or 0)
+    return rejected >= 2 or max(repeated_actions(memory).values(), default=0) >= _CIRCLE_REPEATS
+
+
 def required_form_controls_filled(
     snapshot: Mapping[str, Any],
     form_values: Mapping[str, Any],
