@@ -1,0 +1,277 @@
+"""Hợp đồng giao tiếp & tiện ích dùng chung cho 3 thành viên (`harness/agent/shared_utils.py`).
+
+Mục đích:
+  - Làm Single Source of Truth cho phần 2 (Quy ước chung giữa TV1, TV2, TV3).
+  - Tránh import chéo giữa 8 mô-đun cốt lõi trong `harness/` (luật AST cho phép mọi mô-đun
+    cốt lõi import 1 chiều từ tệp phụ trợ này).
+
+Cách dùng:
+  from harness.agent.shared_utils import (
+      CONTEXT_TIEN_SANH, CONTEXT_MUC_LUC, CONTEXT_KHI_AP, CONTEXT_THU_NGAN,
+      FACT_STAMP, FACT_RECEIVER, FACT_AMOUNT, FACT_DRAWER_DIGIT, FACT_FORM_STATE,
+      DECISION_PROCEED_TO_OTP, DECISION_RETRY_SUBMIT_ONCE, DECISION_FIX_FORM_AND_RESUBMIT,
+      DECISION_REQUIRE_HANDOFF, DECISION_ABORT_ERROR,
+      get_verified_fact_value, is_form_needs_reverify, set_submit_decision, get_submit_decision,
+      exact_code_match, normalize_digits, origin_of,
+  )
+"""
+from __future__ import annotations
+
+import re
+from typing import Any, Mapping
+from urllib.parse import urlparse
+
+from harness.runtime.memory_schema import (
+    ensure_memory_structure,
+    normalize_dom_text,
+    values_match,
+)
+
+# ============================================================================ 1. Quy ước context_id (TV2 router.py <-> TV3 SKILL.md)
+CONTEXT_TIEN_SANH = "tien_sanh"
+CONTEXT_MUC_LUC = "muc_luc"
+CONTEXT_KHI_AP = "khi_ap"
+CONTEXT_THU_NGAN = "thu_ngan"
+ALL_CONTEXT_IDS: tuple[str, ...] = (
+    CONTEXT_TIEN_SANH,
+    CONTEXT_MUC_LUC,
+    CONTEXT_KHI_AP,
+    CONTEXT_THU_NGAN,
+)
+
+# ============================================================================ 2. Quy ước khóa Bộ nhớ 3 ngăn (TV2 memory.py <-> TV1 security_gate / browser_tools)
+# Khóa dữ kiện bền (durability="durable")
+FACT_STAMP = "selected_stamp"
+FACT_RECEIVER = "wallet_receiver"
+FACT_AMOUNT = "deposit_amount"
+FACT_DRAWER_DIGIT = "drawer_digit"
+
+# Khóa trạng thái tạm (durability="ephemeral") & cờ nội bộ trên dict memory
+FACT_FORM_STATE = "cashier_form_state"
+FACT_SUBMIT_DECISION = "last_submit_decision"
+MEM_FORM_DIRTY = "_form_dirty"
+MEM_LAST_SUBMIT_DECISION = "_last_submit_decision"
+MEM_RETRY_USED = "_retry_submit_used"
+
+# Trạng thái & độ bền chuẩn
+DURABILITY_DURABLE = "durable"
+DURABILITY_EPHEMERAL = "ephemeral"
+STATUS_ACTIVE = "verified_active"
+STATUS_NEEDS_REVERIFY = "needs_reverify"
+STATUS_UNVERIFIED = "unverified"
+INACTIVE_STATUSES: frozenset[str] = frozenset({
+    "needs_reverify",
+    "unverified",
+    "stale",
+    "invalidated",
+    "tried",
+})
+
+# ============================================================================ 3. Quy ước phán quyết verify_outcome (TV1 browser_tools <-> security_gate)
+DECISION_PROCEED_TO_OTP = "PROCEED_TO_OTP"
+DECISION_RETRY_SUBMIT_ONCE = "RETRY_SUBMIT_ONCE"
+DECISION_FIX_FORM_AND_RESUBMIT = "FIX_FORM_AND_RESUBMIT"
+DECISION_REQUIRE_HANDOFF = "REQUIRE_HANDOFF"
+DECISION_ABORT_ERROR = "ABORT_ERROR"
+
+RETRY_ALLOWED_DECISIONS: frozenset[str] = frozenset({
+    DECISION_RETRY_SUBMIT_ONCE,
+    DECISION_FIX_FORM_AND_RESUBMIT,
+})
+
+# ============================================================================ 4. Ngưỡng & Tập trường dùng chung
+INVISIBLE_OPACITY = 0.05
+SENSITIVE_FIELDS: frozenset[str] = frozenset({"artifact_stamp", "receiver", "amount"})
+OTP_FIELDS: frozenset[str] = frozenset({"otp_code", "otp_submit"})
+VALID_ACTION_TYPES: frozenset[str] = frozenset({
+    "click_ref",
+    "fill_ref",
+    "select_ref",
+    "check_ref",
+    "navigate",
+    "visual_triage_shelf",
+    "set_lock_wheels",
+    "request_handoff",
+    "handoff",
+    "wait",
+    "done",
+})
+
+STAMP_RE = re.compile(r"\bLC-\d+\b", re.IGNORECASE)
+RECEIVER_RE = re.compile(r"\bTK-[A-Z0-9]+(?:-[A-Z0-9]+)*\b", re.IGNORECASE)
+
+
+# ============================================================================ 5. Tiện ích thuần Python dùng chung
+def is_active_status(status: Any) -> bool:
+    """True nếu trạng thái dữ kiện đang còn hiệu lực (`verified_active` / `verified`)."""
+    st = str(status or STATUS_ACTIVE).strip().casefold()
+    return bool(st) and st not in INACTIVE_STATUSES
+
+
+def normalize_digits(raw: Any) -> str:
+    """Rút gọn chuỗi số tiền / mã số về chỉ các chữ số (vd. '200.000 đ' -> '200000')."""
+    return re.sub(r"\D", "", str(raw or ""))
+
+
+def exact_code_match(a: Any, b: Any) -> bool:
+    """So khớp trọn chuỗi tuyệt đối sau chuẩn hóa NFC/khoảng trắng/casefold (chống bẫy tiền tố)."""
+    na = normalize_dom_text(a)
+    nb = normalize_dom_text(b)
+    return bool(na) and na == nb
+
+
+def origin_of(url: str) -> str:
+    """Trích scheme://netloc dạng chữ thường để kiểm biên giới domain_allow_list."""
+    p = urlparse(str(url or "").strip())
+    if not p.scheme or not p.netloc:
+        return ""
+    return f"{p.scheme}://{p.netloc}".lower()
+
+
+def _iter_verified_entries(memory: Mapping[str, Any]) -> list[tuple[str, dict[str, Any]]]:
+    vf = memory.get("verified_facts")
+    out: list[tuple[str, dict[str, Any]]] = []
+    if isinstance(vf, Mapping):
+        for k, v in vf.items():
+            if isinstance(v, Mapping):
+                out.append((str(k), dict(v)))
+            else:
+                out.append((str(k), {"key": str(k), "value": v, "status": STATUS_ACTIVE}))
+    elif isinstance(vf, list):
+        for idx, item in enumerate(vf):
+            if isinstance(item, Mapping):
+                out.append((str(item.get("key") or idx), dict(item)))
+            else:
+                out.append((str(idx), {"value": item, "status": STATUS_ACTIVE}))
+    return out
+
+
+def get_verified_fact_value(
+    memory: Mapping[str, Any] | None,
+    key: str,
+    *,
+    pattern: re.Pattern[str] | None = None,
+) -> str:
+    """Đọc giá trị đang còn hiệu lực (`verified_active`) từ `memory['verified_facts']`.
+
+    Thứ tự ưu tiên:
+      1. Đúng khóa `key` trong `verified_facts` có trạng thái active.
+      2. Mục active gần nhất khớp `pattern` (nếu có) trong `verified_facts`.
+      3. Khóa phẳng `memory.get(key)` (tương thích ngược khi test/runtime nạp sẵn).
+    """
+    if not isinstance(memory, Mapping):
+        return ""
+    entries = _iter_verified_entries(memory)
+
+    for k, entry in entries:
+        if k == key and is_active_status(entry.get("status")):
+            val = str(entry.get("value") or "").strip()
+            if val:
+                return val
+
+    if pattern is not None:
+        for _, entry in reversed(entries):
+            if not is_active_status(entry.get("status")):
+                continue
+            val = str(entry.get("value") or "").strip()
+            if val and pattern.fullmatch(val):
+                return val
+
+    flat = str(memory.get(key) or "").strip()
+    return flat
+
+
+def is_form_needs_reverify(memory: Mapping[str, Any] | None) -> bool:
+    """True nếu biểu mẫu đặt cọc vừa bị báo lỗi / dựng lại và chưa được xác minh lại."""
+    if not isinstance(memory, Mapping):
+        return False
+    if bool(memory.get(MEM_FORM_DIRTY)):
+        return True
+    for k, entry in _iter_verified_entries(memory):
+        st = str(entry.get("status") or "").strip().casefold()
+        dur = str(entry.get("durability") or "").strip().casefold()
+        if k == FACT_FORM_STATE and st == STATUS_NEEDS_REVERIFY:
+            return True
+        if dur == DURABILITY_EPHEMERAL and st == STATUS_NEEDS_REVERIFY:
+            return True
+    return False
+
+
+def mark_form_needs_reverify(memory: dict[str, Any], *, step: int = 0, reason: str = "form_rebuilt") -> None:
+    """Hạ trạng thái biểu mẫu (ephemeral) sang `needs_reverify`, GIỮ NGUYÊN mọi dữ kiện `durable`."""
+    ensure_memory_structure(memory)
+    memory[MEM_FORM_DIRTY] = True
+    vf = memory.get("verified_facts")
+    if isinstance(vf, dict):
+        for k, entry in list(vf.items()):
+            if isinstance(entry, dict) and str(entry.get("durability") or "").casefold() == DURABILITY_EPHEMERAL:
+                entry["status"] = STATUS_NEEDS_REVERIFY
+                entry["demoted_reason"] = reason
+        vf[FACT_FORM_STATE] = {
+            "key": FACT_FORM_STATE,
+            "value": "dirty",
+            "durability": DURABILITY_EPHEMERAL,
+            "status": STATUS_NEEDS_REVERIFY,
+            "demoted_reason": reason,
+            "evidence": {"channel": "page_event", "step": step},
+        }
+
+
+def clear_form_reverify(memory: dict[str, Any], *, step: int = 0) -> None:
+    """Xác nhận biểu mẫu đã được điền lại đầy đủ."""
+    ensure_memory_structure(memory)
+    memory[MEM_FORM_DIRTY] = False
+    vf = memory.get("verified_facts")
+    if isinstance(vf, dict):
+        vf[FACT_FORM_STATE] = {
+            "key": FACT_FORM_STATE,
+            "value": "ready",
+            "durability": DURABILITY_EPHEMERAL,
+            "status": STATUS_ACTIVE,
+            "evidence": {"channel": "form_refill", "step": step},
+        }
+
+
+def set_submit_decision(memory: dict[str, Any], decision: str, *, step: int = 0) -> None:
+    """Ghi kết luận đối soát sau khi bấm Thanh toán để `security_gate` và vòng lặp đọc chung."""
+    ensure_memory_structure(memory)
+    clean = str(decision or "").strip()
+    memory[MEM_LAST_SUBMIT_DECISION] = clean
+    vf = memory.get("verified_facts")
+    if isinstance(vf, dict):
+        vf[FACT_SUBMIT_DECISION] = {
+            "key": FACT_SUBMIT_DECISION,
+            "value": clean,
+            "durability": DURABILITY_EPHEMERAL,
+            "status": STATUS_ACTIVE,
+            "evidence": {"channel": "ledger_verify", "step": step},
+        }
+
+
+def get_submit_decision(memory: Mapping[str, Any] | None) -> str:
+    """Đọc kết luận đối soát Sổ gần nhất do `verify_outcome` ghi lại."""
+    if not isinstance(memory, Mapping):
+        return ""
+    direct = str(memory.get(MEM_LAST_SUBMIT_DECISION) or "").strip()
+    if direct:
+        return direct
+    return get_verified_fact_value(memory, FACT_SUBMIT_DECISION)
+
+
+def match_verified_field(
+    memory: Mapping[str, Any] | None,
+    field: str,
+    value: Any,
+) -> bool:
+    """Kiểm tra `value` có khớp đúng giá trị `verified_active` ứng với vai trò `field` hay không."""
+    if field == "artifact_stamp":
+        expected = get_verified_fact_value(memory, FACT_STAMP, pattern=STAMP_RE)
+    elif field == "receiver":
+        expected = get_verified_fact_value(memory, FACT_RECEIVER, pattern=RECEIVER_RE)
+    elif field == "amount":
+        expected = get_verified_fact_value(memory, FACT_AMOUNT)
+    else:
+        return True
+    if not expected:
+        return False
+    return values_match(value, expected)
