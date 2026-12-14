@@ -402,10 +402,7 @@ def _candidate_that_opened_lock(memory: Mapping[str, Any]) -> str:
     candidates = [str(c) for c in memory.get(_MEM_CANDIDATES) or []]
     code = str(memory.get(_MEM_LOCK_CODE) or "")
     if code:
-        # Ưu tiên tem nằm ở cuối mã; nếu ổ khóa ghép theo thứ tự khác thì tem vẫn nằm liền đâu đó trong mã
-        fits = [c for c in candidates if code.endswith(normalize_digits(c))] or [
-            c for c in candidates if normalize_digits(c) in code
-        ]
+        fits = [c for c in candidates if code.endswith(normalize_digits(c))]
         # "LC-89" khớp tổ hợp 789 chặt hơn "HS-9"
         longest = max((len(normalize_digits(c)) for c in fits), default=0)
         candidates = [c for c in fits if len(normalize_digits(c)) == longest]
