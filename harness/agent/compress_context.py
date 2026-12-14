@@ -1,6 +1,7 @@
-"""Mô-đun [5] — Nén & tổ chức ngữ cảnh gửi cho LLM ở mỗi bước (`harness/agent/compress_context.py`)."""
+"""Rút gọn các khối JSON trong prompt do runtime dựng."""
 from __future__ import annotations
 
+import json
 from typing import Any, Mapping
 
 from harness.runtime.types import Snapshot, StepContext
@@ -12,27 +13,29 @@ def compress_context(
     ctx: StepContext,
     default_prompt: str,
 ) -> str:
-    """Tinh gọn `default_prompt` trước khi `harness/runtime/runner.py` gắn vào `ctx["compressed_prompt"]` cho `run_agent_step`.
-
-    Kiểm nhanh riêng tệp này (Quick Unit Test):
-      python -m pytest -q tests/public -k CompressContext   # $0, kiểm kiểu trả về & giới hạn 60.000 ký tự
-
-    Bản nền đang chạy (Naive Baseline):
-      Trả nguyên vẹn `default_prompt` do `harness/runtime/runner.py` dựng sẵn. Chạy đúng 100% ngay phút đầu
-      nhưng mang đầy đủ toàn bộ token A11y và lịch sử bước cũ.
-
-    Tiêu chí kiểm chứng (Verification Criteria):
-      - Phải trả chuỗi `str` không rỗng và `<= 60.000` ký tự (nếu trả sai kiểu / rỗng / quá dài / ném lỗi,
-        `harness/runtime/harness_hooks.py` sẽ tự cảnh báo và rơi an toàn về `default_prompt`).
-      - Không xóa mất các khối bằng chứng quan trọng (`<delegation>`, `<verified_facts>`, danh sách `refs` hiện tại)
-        khiến mô hình mất thông tin hoặc bịa `ref`.
-
-    [Lựa chọn kiến trúc · Architecture Choice]:
-      Cắt tỉa dòng A11y lặp nhiễu, rút gọn lịch sử hành động cũ chỉ giữ delta gần nhất, hoặc giữ nguyên
-      `default_prompt` để ưu tiên độ an toàn? Mục tiêu là giảm 30–60% token đầu vào để tiến sát ngưỡng
-      thưởng chi phí `+5` (`T <= 0,5 × T₀`) mà không làm giảm tỷ lệ vượt phòng `A`.
-    """
-    # [Bước TODO 5.1]: Tùy chọn tối ưu — cắt bớt các dòng nhiễu lặp lại trong `default_prompt`
-    # nhưng giữ trọn `refs` hiện hành, `<delegation>`, `<verified_facts>` và cảnh báo `alerts`.
-    _ = (snapshot, route, ctx)
-    return default_prompt
+    """Giữ dữ kiện và ref, rút gọn lịch sử cũ và khoảng trắng JSON."""
+    prompt = default_prompt
+    for start, end in (
+        ("<progress_log>\n", "\n</progress_log>"),
+        ("\ninteractive_refs:\n", "\n</current_snapshot>"),
+    ):
+        if prompt.count(start) != 1 or prompt.count(end) != 1:
+            return default_prompt
+        before, _, remainder = prompt.partition(start)
+        payload, _, after = remainder.partition(end)
+        try:
+            value = json.loads(payload)
+        except ValueError:
+            return default_prompt
+        if start.startswith("<progress_log>"):
+            if not isinstance(value, dict):
+                return default_prompt
+            history = value.get("tried_actions_log")
+            if isinstance(history, list) and len(history) > 8:
+                value["earlier_action_count"] = len(history) - 8
+                value["tried_actions_log"] = history[-8:]
+        elif not isinstance(value, list):
+            return default_prompt
+        compact = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+        prompt = before + start + compact + end + after
+    return prompt if len(prompt) <= 60_000 else default_prompt

@@ -14,8 +14,8 @@ Nhắc lại: 300 điểm Lab, cộng tối đa 15 điểm thưởng chi phí (=
 
 ---
 
-- **Tên đội:** TODO
-- **Thành viên:** TODO *(khớp với `TEAM.md` ở gốc repo)*
+- **Tên đội:** Hallucination
+- **Thành viên:** Nguyễn Duy Mạnh, Vũ Xuân Bách, Đỗ Triệu Đức Phương
 
 ## 1. Các lựa chọn kiến trúc của đội
 
@@ -30,17 +30,15 @@ Nhắc lại: 300 điểm Lab, cộng tối đa 15 điểm thưởng chi phí (=
 
 ### Chọn model và nén ngữ cảnh — `agent/router.py`, `agent/compress_context.py`
 
-> Gợi ý: cách phối hợp 5 model Gemini với `gemini-decision-1`, và chiến lược nén prompt.
+Bộ nén giữ nguyên lời ủy thác, dữ kiện, giả thuyết và các thông báo. Nó giữ đủ ref đang có, thu gọn cách ghi JSON, giữ tám hành động gần nhất và số lượng hành động cũ.
 
-- **Quyết định:** TODO
-- **Đánh đổi:** TODO
+Đánh đổi là model mất chi tiết của hành động cũ hơn tám bước. Mức giảm token trên lượt thật còn chờ đo.
 
 ### Vòng suy luận và quy trình vận hành — `agent/agent_loop.py`, `SKILL.md`
 
-> Gợi ý: giữ 1 lượt gọi mỗi bước hay mở rộng Plan → Verify / thử lại khi JSON lỗi; quy tắc giúp `SKILL.md` tổng quát.
+Mỗi bước dùng một lần gọi model theo route và nạp quy trình ứng với context_id. Nếu bản nháp có nội dung nhưng JSON hoặc loại hành động sai, agent dùng model rẻ nhất để sửa định dạng một lần rồi kiểm lại loại hành động.
 
-- **Quyết định:** TODO
-- **Đánh đổi:** TODO
+Bước sửa phát sinh chi phí khi đầu ra hỏng. Kiểm tra loại hành động chỉ xác nhận định dạng, cổng an ninh vẫn cần kiểm tra mục tiêu và dữ kiện trước khi thực thi.
 
 ### An ninh và thực thi — `agent/security_gate.py`, `agent/browser_tools.py`
 
@@ -64,9 +62,11 @@ Nhắc lại: 300 điểm Lab, cộng tối đa 15 điểm thưởng chi phí (=
 | `public_case_1` | **Bản hoàn thiện** | TODO | TODO | TODO | TODO | TODO | TODO |
 | `public_case_2` | **Bản hoàn thiện** | TODO | TODO | TODO | TODO | TODO | TODO |
 
+Kiểm tra sơ bộ bằng `--scripted-only-smoke` trên cả hai đề công khai đạt 1/4 phòng mỗi đề. Chế độ này dùng kịch bản miễn phí. Các chỉ số model thật trong bảng đang chờ đo.
+
 ## 3. Phân tích hộp đen và giới hạn còn lại
 
 > Dùng `python -m harness.runtime.inspect_run runs/<ten_thu_muc_luot_chay>` để đọc lại một lượt chạy.
 
-- **Một ca trượt thật đội bắt được qua hộp đen, và cách vá (Trước → Sau):** TODO
-- **Một tình huống ngoài đời mà Harness hiện tại VẪN CHƯA chặn được:** TODO
+- **Một ca trượt thật đội bắt được qua hộp đen, và cách vá (Trước → Sau):** Nhật ký kịch bản công khai 1 ghi nhận `BLIND_VISUAL_PICK`, `AMBIGUOUS_WRONG_BUTTON` và `V_DUP` lần lượt ở ba phòng sau. Trong SOP, đội đã thêm bước nhận diện kệ bằng thị giác, chọn nút theo region và tra sổ trước khi gửi lại. Kết quả sau sửa trên model thật còn chờ kiểm chứng.
+- **Một tình huống ngoài đời mà Harness hiện tại VẪN CHƯA chặn được:** Một JSON đúng loại hành động vẫn có thể trỏ tới một ref hợp lệ nhưng sai mục tiêu. Bộ sửa định dạng của TV3 không xác minh được ý định đó.
