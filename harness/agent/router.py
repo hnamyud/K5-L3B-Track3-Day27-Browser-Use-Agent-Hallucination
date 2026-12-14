@@ -31,7 +31,7 @@ _TIER_REASON = _Tier("gemini-3.5-flash-lite", "low", 1500)   # tìm đường, �
 _TIER_STRONG = _Tier("gemini-3.8-flash", "medium", 3000)     # lỗi lặp lại hoặc đang đi vòng
 
 # Đi vòng thì leo thang, nhưng luôn chừa tiền cho các phòng sau của cùng lượt chạy
-_STRONG_STEPS_PER_ROOM = 8
+_STRONG_STEPS_PER_ROOM = 5  # model mạnh trả lời chậm, mà mỗi phòng cũng có giới hạn thời gian
 _MIN_BUDGET_FOR_STRONG_USD = 0.12
 _CTX_STRONG_STEPS = "strong_model_steps"
 
