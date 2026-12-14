@@ -7,6 +7,6 @@
 
 | Họ tên | Email @vinuni.edu.vn | Mã học viên |
 |---|---|---|
-| Thành viên 1 | | |
-| Thành viên 2 | | |
-| Thành viên 3 | | |
+| Nguyễn Duy Mạnh | 26ai.manhnd9@vinuni.edu.vn | 2A202603806 |
+| Vũ Xuân Bách | 26ai.bachvx2@vinuni.edu.vn | 2A202603803 |
+| Đỗ Triệu Đức Phương | 26ai.phuongdtd@vinuni.edu.vn | 2A202603843 |
