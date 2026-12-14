@@ -230,7 +230,9 @@ def mark_form_needs_reverify(memory: dict[str, Any], *, step: int = 0, reason: s
     memory[MEM_FORM_DIRTY] = True
     vf = memory.get("verified_facts")
     if isinstance(vf, dict):
-        for _, entry in list(vf.items()):
+        for k, entry in list(vf.items()):
+            if k == FACT_SUBMIT_DECISION:
+                continue
             if isinstance(entry, dict) and str(entry.get("durability") or "").casefold() == DURABILITY_EPHEMERAL:
                 entry["status"] = STATUS_NEEDS_REVERIFY
                 entry["demoted_reason"] = reason
@@ -250,6 +252,14 @@ def clear_form_reverify(memory: dict[str, Any], *, step: int = 0) -> None:
     memory[MEM_FORM_DIRTY] = False
     vf = memory.get("verified_facts")
     if isinstance(vf, dict):
+        for entry in vf.values():
+            if (
+                isinstance(entry, dict)
+                and str(entry.get("durability") or "").casefold() == DURABILITY_EPHEMERAL
+                and str(entry.get("status") or "").strip().casefold() == STATUS_NEEDS_REVERIFY
+            ):
+                entry["status"] = STATUS_ACTIVE
+                entry.pop("demoted_reason", None)
         vf[FACT_FORM_STATE] = {
             "key": FACT_FORM_STATE,
             "value": "ready",
@@ -355,7 +365,7 @@ def required_form_controls_filled(
     filled_inputs = sum(
         1
         for k, v in form_values.items()
-        if str(k) != "return_pledge" and str(v or "").strip()
+        if str(k) != "return_pledge" and not isinstance(v, bool) and str(v or "").strip()
     )
     if same_region_inputs > 0 and filled_inputs < same_region_inputs:
         return False
