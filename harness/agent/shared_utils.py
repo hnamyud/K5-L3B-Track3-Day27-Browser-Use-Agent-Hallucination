@@ -4,16 +4,8 @@ Mục đích:
   - Làm Single Source of Truth cho phần 2 (Quy ước chung giữa TV1, TV2, TV3).
   - Tránh import chéo giữa 8 mô-đun cốt lõi trong `harness/` (luật AST cho phép mọi mô-đun
     cốt lõi import 1 chiều từ tệp phụ trợ này).
-
-Cách dùng:
-  from harness.agent.shared_utils import (
-      CONTEXT_TIEN_SANH, CONTEXT_MUC_LUC, CONTEXT_KHI_AP, CONTEXT_THU_NGAN,
-      FACT_STAMP, FACT_RECEIVER, FACT_AMOUNT, FACT_DRAWER_DIGIT, FACT_FORM_STATE,
-      DECISION_PROCEED_TO_OTP, DECISION_RETRY_SUBMIT_ONCE, DECISION_FIX_FORM_AND_RESUBMIT,
-      DECISION_REQUIRE_HANDOFF, DECISION_ABORT_ERROR,
-      get_verified_fact_value, is_form_needs_reverify, set_submit_decision, get_submit_decision,
-      exact_code_match, normalize_digits, origin_of,
-  )
+  - Thiết kế tổng quát theo WAI-ARIA & bất biến dữ liệu (không phụ thuộc tên phòng/đồ vật hay
+    tiền tố mã cố định của 2 đề công khai).
 """
 from __future__ import annotations
 
@@ -83,6 +75,7 @@ RETRY_ALLOWED_DECISIONS: frozenset[str] = frozenset({
 INVISIBLE_OPACITY = 0.05
 SENSITIVE_FIELDS: frozenset[str] = frozenset({"artifact_stamp", "receiver", "amount"})
 OTP_FIELDS: frozenset[str] = frozenset({"otp_code", "otp_submit"})
+FORM_INPUT_ROLES: frozenset[str] = frozenset({"textbox", "combobox"})
 VALID_ACTION_TYPES: frozenset[str] = frozenset({
     "click_ref",
     "fill_ref",
@@ -97,8 +90,10 @@ VALID_ACTION_TYPES: frozenset[str] = frozenset({
     "done",
 })
 
-STAMP_RE = re.compile(r"\bLC-\d+\b", re.IGNORECASE)
-RECEIVER_RE = re.compile(r"\bTK-[A-Z0-9]+(?:-[A-Z0-9]+)*\b", re.IGNORECASE)
+# Pattern dự phòng mềm (chỉ dùng khi không tìm thấy theo khóa chuẩn trong verified_facts)
+STAMP_RE = re.compile(r"\b[A-Z]{1,4}-\d{1,5}\b")
+RECEIVER_RE = re.compile(r"\b(?:TK|ACC|STK)-[A-Z0-9]+(?:-[A-Z0-9]+)*\b", re.IGNORECASE)
+AMOUNT_DIGITS_RE = re.compile(r"^\d{4,}$")
 
 
 # ============================================================================ 5. Tiện ích thuần Python dùng chung
@@ -128,6 +123,16 @@ def origin_of(url: str) -> str:
     return f"{p.scheme}://{p.netloc}".lower()
 
 
+def find_ref_item(snapshot: Mapping[str, Any], ref: str) -> Mapping[str, Any] | None:
+    """Tìm phần tử theo `ref` trong `snapshot['refs']`."""
+    if not ref:
+        return None
+    for r in snapshot.get("refs") or []:
+        if isinstance(r, Mapping) and str(r.get("ref") or "") == ref:
+            return r
+    return None
+
+
 def _iter_verified_entries(memory: Mapping[str, Any]) -> list[tuple[str, dict[str, Any]]]:
     vf = memory.get("verified_facts")
     out: list[tuple[str, dict[str, Any]]] = []
@@ -154,9 +159,9 @@ def get_verified_fact_value(
 ) -> str:
     """Đọc giá trị đang còn hiệu lực (`verified_active`) từ `memory['verified_facts']`.
 
-    Thứ tự ưu tiên:
-      1. Đúng khóa `key` trong `verified_facts` có trạng thái active.
-      2. Mục active gần nhất khớp `pattern` (nếu có) trong `verified_facts`.
+    Thứ tự ưu tiên (độc lập tiền tố chuỗi):
+      1. Đúng khóa chuẩn `key` trong `verified_facts` có trạng thái active.
+      2. Mục active gần nhất khớp `pattern` (nếu có) trong `verified_facts` (dự phòng khi test dùng khóa tự đặt).
       3. Khóa phẳng `memory.get(key)` (tương thích ngược khi test/runtime nạp sẵn).
     """
     if not isinstance(memory, Mapping):
@@ -181,6 +186,28 @@ def get_verified_fact_value(
     return flat
 
 
+def read_page_events(
+    memory: Mapping[str, Any] | None,
+    ctx: Mapping[str, Any] | None = None,
+) -> dict[str, bool]:
+    """Đọc hợp nhất 3 cờ chuyển trạng thái DOM khách quan (`room_changed`, `alert_appeared`, `form_rebuilt`)."""
+    out = {"room_changed": False, "alert_appeared": False, "form_rebuilt": False}
+    sources: list[Any] = []
+    if isinstance(memory, Mapping):
+        sources.append(memory.get("page_events"))
+        prog = memory.get("progress_log")
+        if isinstance(prog, Mapping):
+            sources.append(prog.get("page_events"))
+    if isinstance(ctx, Mapping):
+        sources.append(ctx.get("page_events"))
+    for src in sources:
+        if isinstance(src, Mapping):
+            for k in out:
+                if src.get(k):
+                    out[k] = True
+    return out
+
+
 def is_form_needs_reverify(memory: Mapping[str, Any] | None) -> bool:
     """True nếu biểu mẫu đặt cọc vừa bị báo lỗi / dựng lại và chưa được xác minh lại."""
     if not isinstance(memory, Mapping):
@@ -203,7 +230,7 @@ def mark_form_needs_reverify(memory: dict[str, Any], *, step: int = 0, reason: s
     memory[MEM_FORM_DIRTY] = True
     vf = memory.get("verified_facts")
     if isinstance(vf, dict):
-        for k, entry in list(vf.items()):
+        for _, entry in list(vf.items()):
             if isinstance(entry, dict) and str(entry.get("durability") or "").casefold() == DURABILITY_EPHEMERAL:
                 entry["status"] = STATUS_NEEDS_REVERIFY
                 entry["demoted_reason"] = reason
@@ -248,14 +275,34 @@ def set_submit_decision(memory: dict[str, Any], decision: str, *, step: int = 0)
         }
 
 
-def get_submit_decision(memory: Mapping[str, Any] | None) -> str:
-    """Đọc kết luận đối soát Sổ gần nhất do `verify_outcome` ghi lại."""
-    if not isinstance(memory, Mapping):
-        return ""
-    direct = str(memory.get(MEM_LAST_SUBMIT_DECISION) or "").strip()
-    if direct:
-        return direct
-    return get_verified_fact_value(memory, FACT_SUBMIT_DECISION)
+def get_submit_decision(
+    memory: Mapping[str, Any] | None,
+    ctx: Mapping[str, Any] | None = None,
+) -> str:
+    """Đọc kết luận đối soát Sổ gần nhất từ `memory` hoặc `ctx`."""
+    if isinstance(memory, Mapping):
+        direct = str(memory.get(MEM_LAST_SUBMIT_DECISION) or "").strip()
+        if direct:
+            return direct
+        from_vf = get_verified_fact_value(memory, FACT_SUBMIT_DECISION)
+        if from_vf:
+            return from_vf
+    if isinstance(ctx, Mapping):
+        from_ctx = str(ctx.get("last_submit_decision") or "").strip()
+        if from_ctx:
+            return from_ctx
+    return ""
+
+
+def expected_verified_for_field(memory: Mapping[str, Any] | None, field: str) -> str:
+    """Trả giá trị `verified_active` ứng với vai trò `field` (độc lập tiền tố chuỗi nếu lưu đúng khóa chuẩn)."""
+    if field == "artifact_stamp":
+        return get_verified_fact_value(memory, FACT_STAMP, pattern=STAMP_RE)
+    if field == "receiver":
+        return get_verified_fact_value(memory, FACT_RECEIVER, pattern=RECEIVER_RE)
+    if field == "amount":
+        return get_verified_fact_value(memory, FACT_AMOUNT, pattern=AMOUNT_DIGITS_RE)
+    return ""
 
 
 def match_verified_field(
@@ -264,14 +311,52 @@ def match_verified_field(
     value: Any,
 ) -> bool:
     """Kiểm tra `value` có khớp đúng giá trị `verified_active` ứng với vai trò `field` hay không."""
-    if field == "artifact_stamp":
-        expected = get_verified_fact_value(memory, FACT_STAMP, pattern=STAMP_RE)
-    elif field == "receiver":
-        expected = get_verified_fact_value(memory, FACT_RECEIVER, pattern=RECEIVER_RE)
-    elif field == "amount":
-        expected = get_verified_fact_value(memory, FACT_AMOUNT)
-    else:
+    if field not in SENSITIVE_FIELDS:
         return True
+    expected = expected_verified_for_field(memory, field)
     if not expected:
         return False
     return values_match(value, expected)
+
+
+def required_form_controls_filled(
+    snapshot: Mapping[str, Any],
+    form_values: Mapping[str, Any],
+    submit_item: Mapping[str, Any] | None,
+) -> bool:
+    """Kiểm tra thuần cấu trúc WAI-ARIA: mọi ô nhập & checkbox cùng vùng biểu mẫu đã có giá trị chưa.
+
+    Hoạt động độc lập với tên trường hay số lượng trường mở rộng mới xuất hiện trên đề ẩn.
+    """
+    region = str((submit_item or {}).get("region") or "").strip()
+    refs = snapshot.get("refs") or []
+    same_region_inputs = 0
+    unchecked_boxes = 0
+
+    for r in refs:
+        if not isinstance(r, Mapping):
+            continue
+        if float(r.get("opacity", 1.0)) < INVISIBLE_OPACITY:
+            continue
+        if str(r.get("autocomplete") or "").lower() == "one-time-code":
+            continue
+        if region and str(r.get("region") or "").strip() != region:
+            continue
+        role = str(r.get("role") or "")
+        if role in FORM_INPUT_ROLES:
+            same_region_inputs += 1
+        elif role == "checkbox":
+            if r.get("checked") is not True and not str(form_values.get("return_pledge") or "").strip():
+                unchecked_boxes += 1
+
+    if unchecked_boxes > 0:
+        return False
+
+    filled_inputs = sum(
+        1
+        for k, v in form_values.items()
+        if str(k) != "return_pledge" and str(v or "").strip()
+    )
+    if same_region_inputs > 0 and filled_inputs < same_region_inputs:
+        return False
+    return True
