@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
-from typing import Any, Iterator, Mapping
+from typing import Any, Iterator, Mapping, NamedTuple
 
 from harness.agent.shared_utils import (
     DURABILITY_DURABLE,
@@ -38,15 +38,17 @@ _ACCOUNT_RE = re.compile(r"(?=[^\W_]*[\w-]*\d)[^\W_][\w-]{3,39}")
 _MONEY_RE = re.compile(
     r"(\d{1,3}(?:[., \u00a0]\d{3})+|\d{4,})\s*(?:đồng|vnđ|vnd|đ|₫)?\s*(?:[.;]|/.*|\(.*\))?", re.IGNORECASE
 )
-# Nút nằm sát giá trị bị innerText dính liền ("...-01Copy", "... đCopy"): cắt tại chỗ bắt đầu từ viết hoa chữ đầu
-_GLUED_WORD_RE = re.compile(r"(?<=[A-Z0-9đ₫])[^\W\d_a-z][^\W\d_A-Z]+(?:\s.*)?$")
+# Từ có thể là chữ của nút bị innerText dính liền vào giá trị ("...-01Copy", "... đCopy")
+_GLUED_WORD_RE = re.compile(r"(?<=[A-Z0-9đ₫])[^\W\d_]{2,}")
 
 # ---------------------------------------------------------------- Mẫu nhãn (chạy trên văn bản đã `_fold` bỏ dấu)
+# Nhãn chỉ để ƯU TIÊN khi trang có nhiều giá trị cùng hình dạng. Khi nhãn lạ, tài khoản, mức cọc và mã tem vẫn
+# được suy từ cấu trúc trang (xem `_extract_durable_facts` và `_find_stamps`).
 _RECEIVER_LABEL_RE = re.compile(
-    r"\b(?:tai khoan|stk|account)\b.*\b(?:nhan|thu huong|coc|receiver|beneficiary)\b"
+    r"\b(?:tai khoan|stk|account)\b(?!.*\bgui\b).*\b(?:nhan|thu huong|coc|receiver|beneficiary)\b"
     r"|\b(?:don vi|ben|noi) (?:nhan|thu huong)\b|\b(?:receiver|beneficiary|payee)\b"
 )
-_RECEIVER_LABEL_EXCLUDE_RE = re.compile(r"\b(?:nguon|gui|hoan tra|khong|cu|het hieu luc)\b")
+_RECEIVER_LABEL_EXCLUDE_RE = re.compile(r"\b(?:nguon|hoan tra|khong|cu|het hieu luc)\b")
 _AMOUNT_LABEL_RE = re.compile(r"\b(?:coc|ky quy|deposit)\b")
 _AMOUNT_LABEL_EXCLUDE_RE = re.compile(
     r"\b(?:so du|con lai|kha dung|balance|han muc|toi da|toi thieu|tren|duoi|da (?:thu|tra|coc)|tai khoan|khong|cu)\b"
@@ -62,18 +64,23 @@ _REJECTED_LINE_RE = re.compile(r"\b(?:failed|rejected|tu choi|canh bao|khong kho
 
 # ---------------------------------------------------------------- Tín hiệu mở khóa (văn bản đã `_fold`, trừ 2 mẫu có dấu)
 _LOCK_NOUN_RE = re.compile(r"\b(?:khoa|chot|lock|unlock|unlocked)\b")
+# Khẳng định đã xong = động từ mở + dấu hiệu hoàn thành ("đã ..." đứng trước, hoặc "... rồi/xong/thành công" đứng sau).
+# Chỉ có động từ ("mở khóa") thì có thể là tên nút hoặc lời hướng dẫn.
+_OPEN_VERB = r"(?:mo|nha|bat|giai|go|open|unlock)"
 _OPENED_RE = re.compile(
-    r"\bda (?:duoc )?(?:mo|nha|bat|go|giai)\b|\b(?:mo|nha|giai|go)\b[^,]{0,24}\bthanh cong\b|\bunlocked\b|\bopened\b"
+    rf"\bda (?:\w+ )?{_OPEN_VERB}\b|\b{_OPEN_VERB}\b[^,]{{0,24}}\b(?:roi|xong|thanh cong)\b|\b(?:unlocked|opened)\b"
 )
+# Dạng trạng thái: "<ổ khóa>: mở", "<ổ khóa> trạng thái mở"
+_OPEN_STATE_RE = re.compile(rf"(?::|\btrang thai|\bstatus|\bis)\s*(?:dang )?{_OPEN_VERB}\s*$")
 _CARD_CONFIRMED_RE = re.compile(r"\bthe (?:tu |luu )?kho\b.{0,24}\b(?:xac nhan|bat ra|da nhan)\b")
 _NEGATED_RE = re.compile(
     r"\b(?:chưa|không|thất bại|sai|nếu|khi|hãy|sẽ|cần|phải|not|failed|if|when|until)\b"
 )
-_STILL_LOCKED_RE = re.compile(r"\b(?:dang|con|van|bi) (?:bi )?khoa\b|\bchua (?:duoc )?(?:mo|nha|bat|go|giai)\b|\b(?:is|still) locked\b")
+_STILL_LOCKED_RE = re.compile(r"\b(?:dang|con|van|bi) (?:bi )?(?:khoa|dong)\b|\bchua (?:duoc )?(?:mo|nha|bat|go|giai)\b|\b(?:is|still) locked\b")
 # Cửa/cổng/tủ là chốt của phòng khác, không phải bằng chứng cho mã tem (trừ khi câu nói rõ về ổ/hộp/chốt)
 _OTHER_LOCK_RE = re.compile(r"\b(?:cửa|cổng|tủ|door|gate|cabinet)\b")
 _THIS_LOCK_RE = re.compile(r"\b(?:hop|o khoa|chot|box)\b")
-_OPEN_ACTION_RE = re.compile(r"\b(?:mo|bat|nha|giai|go|open|unlock)\b")
+_OPEN_ACTION_RE = re.compile(rf"\b{_OPEN_VERB}\b")
 # Giá trị 1 chữ số của điều khiển dạng bánh số trong cây WAI-ARIA: `- status "...": "7"`
 _AX_DIAL_RE = re.compile(r"""^\s*-\s*(?:status|spinbutton|slider)\b[^\n]*:\s*["']?(\d)["']?\s*$""", re.MULTILINE)
 _AX_BUTTON_TEXT_RE = re.compile(r"""^\s*-\s*'?button\b[^\n]*"'?(?:\s*\[[^\]]*\])*:\s*["']?(.+?)["']?\s*$""", re.MULTILINE)
@@ -163,10 +170,14 @@ def _drop_unverified(memory: dict[str, Any], key: str) -> None:
     uh[:] = [x for x in uh if not (isinstance(x, Mapping) and x.get("key") == key)]
 
 
+def _has_active_fact(memory: Mapping[str, Any], key: str) -> bool:
+    cur = memory["verified_facts"].get(key)
+    return isinstance(cur, Mapping) and is_active_status(cur.get("status"))
+
+
 def _put_durable(memory: dict[str, Any], key: str, value: str, *, step: int, channel: str, exact_text: str) -> None:
     """Ghi dữ kiện bền; giữ nguyên bằng chứng cũ nếu cùng giá trị đang còn hiệu lực."""
-    cur = memory["verified_facts"].get(key)
-    if isinstance(cur, Mapping) and is_active_status(cur.get("status")) and values_match(cur.get("value"), value):
+    if _has_active_fact(memory, key) and values_match(memory["verified_facts"][key].get("value"), value):
         return
     _put_verified(memory, key, value, durability=DURABILITY_DURABLE, channel=channel, step=step, exact_text=exact_text)
     _drop_unverified(memory, key)
@@ -212,55 +223,98 @@ def _strip_glued_buttons(value: str, button_texts: list[str]) -> str:
     for label in button_texts:
         if len(value) > len(label) and value.endswith(label):
             return value[: -len(label)].rstrip()
-    return _GLUED_WORD_RE.sub("", value).rstrip()
+    for m in _GLUED_WORD_RE.finditer(value):
+        word = m.group(0)
+        if word[0].isupper() and word[1:].islower():  # "Copy", không phải "VNĐ"
+            return value[: m.start()].rstrip()
+    return value
 
 
-def _label_value_pairs(lines: list[str], button_texts: list[str]) -> Iterator[tuple[str, str]]:
-    """Sinh cặp (nhãn chữ thường còn dấu, giá trị nguyên văn) cho 3 kiểu trình bày: `nhãn: giá trị`,
-    `nhãn giá trị` cùng dòng, và nhãn ở dòng trên / giá trị ở dòng dưới (`<dt>`/`<dd>`)."""
+class _Field(NamedTuple):
+    label: str        # chữ thường, còn dấu
+    value: str        # nguyên văn trên trang
+    has_button: bool  # trang đặt một nút (sao chép...) ngay cạnh giá trị
+
+
+def _label_value_fields(lines: list[str], button_texts: list[str]) -> Iterator[_Field]:
+    """Đọc 3 kiểu trình bày: `nhãn: giá trị`, `nhãn giá trị` cùng dòng, và nhãn ở dòng trên / giá trị ở
+    dòng dưới (`<dt>`/`<dd>`)."""
+
+    def field(label: str, raw: str) -> _Field:
+        value = _strip_glued_buttons(raw, button_texts)
+        return _Field(normalize_dom_text(label), value, value != raw.rstrip())
+
     for i, line in enumerate(lines):
         if not line:
             continue
         below = lines[i + 1] if i + 1 < len(lines) else ""
         label, colon, value = line.partition(":")
         if colon and value.strip():
-            yield normalize_dom_text(label), _strip_glued_buttons(value.strip(), button_texts)
+            yield field(label, value.strip())
             continue
         if below:
-            yield normalize_dom_text(label), _strip_glued_buttons(below, button_texts)
+            yield field(label, below)
         inline = re.match(r"(\D{3,80}?)\s+(\d.*)$", line) or re.match(r"(.{3,80})\s+(\S*\d\S*)$", line)
         if inline:
-            yield normalize_dom_text(inline.group(1)), _strip_glued_buttons(inline.group(2), button_texts)
+            yield field(inline.group(1), inline.group(2))
 
 
-def _extract_durable_facts(
-    memory: dict[str, Any], pairs: list[tuple[str, str]], trusted_codes: list[str], step: int
-) -> None:
-    """Trích tài khoản nhận cọc, mức cọc và chữ số ngăn theo vai trò của nhãn."""
-    found: dict[str, list[tuple[bool, str, str]]] = {FACT_RECEIVER: [], FACT_AMOUNT: [], FACT_DRAWER_DIGIT: []}
-    for raw_label, value in pairs:
-        label = _fold(raw_label)
-        official = bool(_OFFICIAL_LABEL_RE.search(label))
-        if _RECEIVER_LABEL_RE.search(label) and not _RECEIVER_LABEL_EXCLUDE_RE.search(label):
-            account = value.rstrip(".;,")
-            if _ACCOUNT_RE.fullmatch(account) and not any(exact_code_match(account, t) for t in trusted_codes):
-                found[FACT_RECEIVER].append((official, account, account))
-        if _AMOUNT_LABEL_RE.search(label) and not _AMOUNT_LABEL_EXCLUDE_RE.search(label):
-            money = _MONEY_RE.fullmatch(value)
-            if money:
-                found[FACT_AMOUNT].append((official, normalize_digits(money.group(1)), money.group(1)))
-        if _DRAWER_LABEL_RE.search(raw_label) and not _DRAWER_LABEL_EXCLUDE_RE.search(raw_label):
-            digit = re.fullmatch(r"(\d)[.;]?", value)
-            if digit:
-                # Một chữ số đơn lẻ có ở khắp trang nên bằng chứng chỉ cần là chính nó.
-                found[FACT_DRAWER_DIGIT].append((official, digit.group(1), digit.group(1)))
+def _only_one(hits: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    """Giữ kết quả suy từ cấu trúc chỉ khi nó là duy nhất, không chọn hộ khi trang có nhiều khả năng."""
+    distinct = {normalize_dom_text(v) for v, _ in hits}
+    return hits[:1] if len(distinct) == 1 else []
 
-    for key, hits in found.items():
-        best = [h for h in hits if h[0]] or hits
-        if not best:
+
+def _extract_durable_facts(memory: dict[str, Any], fields: list[_Field], trusted_codes: list[str], step: int) -> None:
+    """Trích mức cọc, tài khoản nhận và chữ số ngăn.
+
+    Mỗi vai trò tìm theo nhãn trước. Nhãn lạ thì suy từ cấu trúc:
+      - mức cọc: số tiền duy nhất được trang đặt nút ngay bên cạnh (trang mời dùng lại giá trị đó);
+      - tài khoản nhận: mã duy nhất trên trang có công bố mức cọc, ưu tiên mã có nút bên cạnh.
+    """
+    money: list[tuple[_Field, str, str]] = []     # (trường, giá trị chuẩn hóa, nguyên văn)
+    accounts: list[tuple[_Field, str, str]] = []
+    digits: list[tuple[_Field, str, str]] = []
+    for f in fields:
+        label = _fold(f.label)
+        amount = _MONEY_RE.fullmatch(f.value)
+        if amount and not _AMOUNT_LABEL_EXCLUDE_RE.search(label):
+            money.append((f, normalize_digits(amount.group(1)), amount.group(1)))
+        account = f.value.rstrip(".;,")
+        if (
+            _ACCOUNT_RE.fullmatch(account)
+            and not _RECEIVER_LABEL_EXCLUDE_RE.search(label)
+            and not any(exact_code_match(account, t) for t in trusted_codes)
+        ):
+            accounts.append((f, account, account))
+        digit = re.fullmatch(r"(\d)[.;]?", f.value)
+        if digit and _DRAWER_LABEL_RE.search(f.label) and not _DRAWER_LABEL_EXCLUDE_RE.search(f.label):
+            digits.append((f, digit.group(1), digit.group(1)))
+
+    def by_label(hits: list[tuple[_Field, str, str]], pattern: re.Pattern[str]) -> list[tuple[str, str]]:
+        named = [h for h in hits if pattern.search(_fold(h[0].label))]
+        official = [h for h in named if _OFFICIAL_LABEL_RE.search(_fold(h[0].label))]
+        return [(value, exact) for _, value, exact in official or named]
+
+    amount_hits = by_label(money, _AMOUNT_LABEL_RE)
+    if not amount_hits and not _has_active_fact(memory, FACT_AMOUNT):
+        amount_hits = _only_one([(v, x) for f, v, x in money if f.has_button])
+
+    receiver_hits = by_label(accounts, _RECEIVER_LABEL_RE)
+    if not receiver_hits and amount_hits and not _has_active_fact(memory, FACT_RECEIVER):
+        codes = [(f, v, x) for f, v, x in accounts if any(ch.isalpha() for ch in v)]
+        with_button = [(v, x) for f, v, x in codes if f.has_button]
+        receiver_hits = _only_one(with_button or [(v, x) for _, v, x in codes])
+
+    for key, hits in (
+        (FACT_AMOUNT, amount_hits),
+        (FACT_RECEIVER, receiver_hits),
+        (FACT_DRAWER_DIGIT, [(v, x) for _, v, x in digits]),
+    ):
+        if not hits:
             continue
-        _, value, exact = best[0]
-        if any(not values_match(h[1], value) for h in best):
+        value, exact = hits[0]
+        if any(not values_match(v, value) for v, _ in hits):
             # Trang nêu nhiều giá trị mâu thuẫn cho cùng một vai trò: không chọn hộ.
             _put_unverified(memory, key, value, step=step, exact_text=exact)
             continue
@@ -276,8 +330,9 @@ def _trusted_codes(ctx: Mapping[str, Any]) -> list[str]:
 
 
 def _find_stamps(lines: list[str], refs: list[Any], trusted_codes: list[str]) -> list[str]:
-    """Mã nằm cùng dòng (hoặc ngay dưới dòng) nói về tem/ấn bản.
+    """Các mã có thể là mã tem: ưu tiên mã có nhãn nói về tem/ấn bản, nhãn lạ thì lấy mọi mã còn lại.
 
+    Lấy rộng vẫn an toàn vì đây mới là ứng viên, muốn thành dữ kiện bền phải có bằng chứng mở khóa.
     Các lựa chọn của combobox chỉ là danh sách để chọn, không phải quan sát, nên dòng chữ của chúng bị bỏ qua.
     """
     options = {
@@ -286,20 +341,20 @@ def _find_stamps(lines: list[str], refs: list[Any], trusted_codes: list[str]) ->
         if isinstance(r, Mapping) and r.get("role") == "combobox"
         for o in r.get("options") or []
     }
-    out: list[str] = []
+    named: list[str] = []
+    others: list[str] = []
     for i, line in enumerate(lines):
         if normalize_dom_text(line) in options:
             continue
-        codes = _STAMP_CODE_RE.findall(line)
+        codes = [c for c in _STAMP_CODE_RE.findall(line) if not any(exact_code_match(c, t) for t in trusted_codes)]
         if not codes:
             continue
         context = _fold(_STAMP_CODE_RE.sub(" ", line))
         if not context and i > 0:
             context = _fold(lines[i - 1])
-        if not _STAMP_CONTEXT_RE.search(context) or _STAMP_CONTEXT_EXCLUDE_RE.search(context):
-            continue
-        out.extend(c for c in codes if c not in out and not any(exact_code_match(c, t) for t in trusted_codes))
-    return out
+        is_named = _STAMP_CONTEXT_RE.search(context) and not _STAMP_CONTEXT_EXCLUDE_RE.search(context)
+        (named if is_named else others).extend(codes)
+    return list(dict.fromkeys(named or others))
 
 
 def _is_about_stamp_lock(raw: str) -> bool:
@@ -309,8 +364,13 @@ def _is_about_stamp_lock(raw: str) -> bool:
     return bool(_THIS_LOCK_RE.search(folded)) or not _OTHER_LOCK_RE.search(normalize_dom_text(raw))
 
 
-def _page_confirms_unlock(text: str, statuses: list[Any], alerts: list[Any]) -> bool:
-    """Trang khẳng định ổ khóa đã mở: có câu khẳng định không bị phủ định và không câu nào nói còn khóa."""
+def _page_confirms_unlock(lines: list[str], statuses: list[Any], alerts: list[Any], refs: list[Any]) -> bool:
+    """Trang khẳng định ổ khóa đã mở: có câu khẳng định không bị phủ định và không câu nào nói còn khóa.
+
+    Dòng chữ trùng tên nút bị bỏ qua vì đó là lệnh có thể bấm, không phải trạng thái.
+    """
+    commands = {normalize_dom_text(r.get("name")) for r in refs if isinstance(r, Mapping) and r.get("role") == "button"}
+    text = "\n".join(x for x in lines if normalize_dom_text(x) not in commands)
     opened = False
     for raw in re.split(r"[\n.;!?]+", "\n".join([text, *map(str, statuses), *map(str, alerts)])):
         clause, about_lock = _fold(raw), _is_about_stamp_lock(raw)
@@ -318,7 +378,7 @@ def _page_confirms_unlock(text: str, statuses: list[Any], alerts: list[Any]) -> 
             return False
         if _NEGATED_RE.search(normalize_dom_text(raw)):
             continue
-        if (about_lock and _OPENED_RE.search(clause)) or _CARD_CONFIRMED_RE.search(clause):
+        if (about_lock and (_OPENED_RE.search(clause) or _OPEN_STATE_RE.search(clause))) or _CARD_CONFIRMED_RE.search(clause):
             opened = True
     return opened
 
@@ -342,7 +402,10 @@ def _candidate_that_opened_lock(memory: Mapping[str, Any]) -> str:
     candidates = [str(c) for c in memory.get(_MEM_CANDIDATES) or []]
     code = str(memory.get(_MEM_LOCK_CODE) or "")
     if code:
-        candidates = [c for c in candidates if code.endswith(normalize_digits(c))]
+        fits = [c for c in candidates if code.endswith(normalize_digits(c))]
+        # "LC-89" khớp tổ hợp 789 chặt hơn "HS-9"
+        longest = max((len(normalize_digits(c)) for c in fits), default=0)
+        candidates = [c for c in fits if len(normalize_digits(c)) == longest]
     return candidates[0] if len(candidates) == 1 else ""
 
 
@@ -377,21 +440,22 @@ def _update_stamp(
     on_page = _find_stamps(lines, refs, trusted_codes)
     seen = in_status or on_page
 
-    if _page_confirms_unlock(text, statuses, list(snapshot.get("alerts") or [])):
+    if _page_confirms_unlock(text.splitlines(), statuses, list(snapshot.get("alerts") or []), refs):
         stamp = seen[0] if len(seen) == 1 else ("" if seen else _candidate_that_opened_lock(memory))
-        if stamp:
+        # Mã đã xác nhận chỉ bị thay bởi một mã từng là ứng viên, không phải mã lạ ở phòng sau.
+        if stamp and (not _has_active_fact(memory, FACT_STAMP) or stamp in (memory.get(_MEM_CANDIDATES) or [])):
             _promote_stamp(memory, stamp, step=step, text=text)
             return
 
+    if _has_active_fact(memory, FACT_STAMP):
+        return  # đã xác nhận xong, mã khác ở các phòng sau không còn là ứng viên
     for stamp in seen:
         history = [c for c in memory.get(_MEM_CANDIDATES) or [] if c != stamp]
         memory[_MEM_CANDIDATES] = [*history, stamp]
-        verified = memory["verified_facts"].get(FACT_STAMP)
-        if not (isinstance(verified, Mapping) and values_match(verified.get("value"), stamp)):
-            _put_unverified(
-                memory, CANDIDATE_STAMP, stamp, step=step, exact_text=stamp,
-                channel="dom_text" if stamp in text else "action_result",
-            )
+        _put_unverified(
+            memory, CANDIDATE_STAMP, stamp, step=step, exact_text=stamp,
+            channel="dom_text" if stamp in text else "action_result",
+        )
 
 
 # ============================================================================ Luồng 4 · Nhóm D: hạn dùng theo sự kiện
@@ -509,7 +573,7 @@ def update_memory(
 
     lines = _source_lines(text, alerts)
     button_texts = _AX_BUTTON_TEXT_RE.findall(str(snapshot.get("ax_tree") or ""))
-    _extract_durable_facts(memory, list(_label_value_pairs(lines, button_texts)), trusted_codes, step)
+    _extract_durable_facts(memory, list(_label_value_fields(lines, button_texts)), trusted_codes, step)
     _update_stamp(memory, snapshot, lines, trusted_codes, step, room_changed=events["room_changed"])
     _update_form_state(memory, events, refs, alerts, step)
     return memory
