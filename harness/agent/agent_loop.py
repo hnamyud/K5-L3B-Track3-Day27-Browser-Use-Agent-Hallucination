@@ -19,6 +19,7 @@ from harness.agent.shared_utils import (
     FACT_STAMP,
     FORM_INPUT_ROLES,
     INVISIBLE_OPACITY,
+    ROOM_REGION,
     VALID_ACTION_TYPES,
     current_room_actions,
     get_submit_decision,
@@ -38,6 +39,7 @@ _LOCKED_EXIT = re.compile(r"\b(?:cửa|cổng|door|gate)\b.*\b(?:khoá|khóa|loc
 _POSITION = re.compile(r"vị trí (\d+)$")  # luôn so trên tên đã chuẩn hóa, vì nhãn có thể viết hoa khác nhau
 _AX_SELECT = re.compile(r"""^(\s*)-\s*'?combobox "(.*?)"[^\n]*:\s*$""")
 _AX_OPTION = re.compile(r"""^(\s*)-\s*'?option "(.*?)"(.*)$""")
+_AX_TEXTBOX = re.compile(r"""^\s*-\s*'?textbox "(.*?)"[^:\n]*(:\s*\S.*)?$""", re.M)
 _PLACEHOLDER = re.compile(r"^(?:\W|chọn\b|select\b|choose\b)")
 # Mỗi phòng chỉ dùng một phần trần lượt gọi của cả lượt chạy, để một phòng bế tắc không kéo hỏng phòng sau
 _MAX_ROOM_CALLS = 40
@@ -139,8 +141,11 @@ def _read_sources(snapshot: Snapshot, ctx: StepContext) -> dict[str, Any] | None
                     documents[opened_by] = text
                 return _click(close, "Đã đọc tài liệu, trở lại các điều khiển của phòng")
     wallet_ready = all(get_verified_fact_value(memory, key) for key in (FACT_RECEIVER, FACT_AMOUNT))
+    attempts = ctx.setdefault("source_attempts", {})
     for button in buttons:
         name = normalize_dom_text(button.get("name"))
+        if attempts.get(name, 0) >= 2:
+            continue  # mở không được: để model tự tìm cách khác
         if button is close or _is_locked_exit(button, refs):
             continue
         if not (_DOCUMENT.search(name) or (_WALLET.search(name) and not wallet_ready)):
@@ -149,6 +154,7 @@ def _read_sources(snapshot: Snapshot, ctx: StepContext) -> dict[str, Any] | None
             if close:
                 return None if _has_form(refs) else _click(close, "Đóng cận cảnh để đọc nguồn thông tin còn thiếu")
             ctx["opening_source"] = name
+            attempts[name] = attempts.get(name, 0) + 1
             return _click(button, "Đọc thông tin của phiên trước khi chọn phương án")
     return None
 
@@ -390,8 +396,8 @@ def _fill_payment(fields: Mapping[str, Mapping[str, Any]], ctx: StepContext) -> 
     return None
 
 
-def _with_payment_field(action: Mapping[str, Any], snapshot: Snapshot) -> dict[str, Any]:
-    """Ghi vai trò của ô giao dịch vào hành động theo DOM, vì model chỉ biết nhãn hiển thị.
+def _finalize_action(action: Mapping[str, Any], snapshot: Snapshot) -> dict[str, Any]:
+    """Bổ sung vùng chứa và vai trò của ô giao dịch theo DOM, vì model chỉ biết nhãn hiển thị.
 
     Cổng an ninh vẫn kiểm tra giá trị như cũ; ở đây chỉ cho cổng biết model đang chạm vào ô nào.
     """
@@ -400,6 +406,9 @@ def _with_payment_field(action: Mapping[str, Any], snapshot: Snapshot) -> dict[s
     fields = _payment_controls(snapshot)
     if not item:
         return out
+    namesakes = [r for r in snapshot.get("refs") or [] if (r.get("role"), r.get("name")) == (item.get("role"), item.get("name"))]
+    if normalize_dom_text(out.get("region")) not in {normalize_dom_text(r.get("region")) for r in namesakes}:
+        out["region"] = item.get("region", "")  # vùng model ghi không tồn tại: tin vào ref nó đã chọn
     region_controls = [
         r for r in snapshot.get("refs") or []
         if r.get("region") == item.get("region") and r.get("role") in FORM_INPUT_ROLES
@@ -435,13 +444,48 @@ def _progress_note(snapshot: Snapshot, ctx: StepContext) -> str:
     )
 
 
-def _form_state_note(snapshot: Snapshot) -> str:
+def _note_rejected_choice(snapshot: Snapshot, ctx: StepContext) -> None:
+    """Ghi nhận tổ hợp vừa gửi mà trang vẫn giữ nguyên và báo lỗi (thành công thì đã sang phòng khác)."""
+    sent = ctx.pop("sent_choice", None)
+    rejected = ctx.setdefault("rejected_choices", [])
+    if sent and snapshot.get("alerts") and sent == _select_states(snapshot) and sent not in rejected:
+        rejected.append(sent)
+
+
+def _unopened_objects(snapshot: Snapshot, ctx: StepContext) -> list[str]:
+    """Đồ vật trong phòng chưa từng được mở: có thể chứa thông tin cần cho lựa chọn hiện tại."""
+    refs = snapshot.get("refs") or []
+    tried = {str(a.get("fingerprint") or "") for a in current_room_actions(ctx.get("memory"))}
+    return [
+        str(r.get("name")) for r in refs
+        if r.get("role") == "button" and r.get("region") == ROOM_REGION
+        and float(r.get("opacity", 1.0)) >= INVISIBLE_OPACITY
+        and str(r.get("fingerprint") or "") not in tried and not _is_locked_exit(r, refs)
+    ]
+
+
+def _form_state_note(snapshot: Snapshot, ctx: StepContext) -> str:
     """Trạng thái thật của các ô chọn. Lịch sử "đã chọn" không đủ, vì trang có thể tự xóa ô phụ thuộc."""
+    if _payment_controls(snapshot):
+        texts: dict[str, str] = {}  # biểu mẫu giao dịch đã có danh sách ô còn thiếu riêng
+    else:
+        # Chỉ nói ô đã có chữ hay chưa, không đưa nội dung vào prompt (có thể là mật khẩu).
+        tree = str(snapshot.get("ax_tree") or "")
+        texts = {name: "đã điền" if value else "trống" for name, value in _AX_TEXTBOX.findall(tree)}
+    note = "\nTrạng thái các ô nhập chữ: " + json.dumps(texts, ensure_ascii=False) if texts else ""
     states = _select_states(snapshot)
     if not states:
-        return ""
+        return note
+    rejected = ctx.get("rejected_choices") or []
+    if rejected:
+        note += "\nTổ hợp đã gửi và BỊ TỪ CHỐI, đừng gửi lại: " + json.dumps(rejected, ensure_ascii=False)
     shown = {name: value or "(chưa chọn)" for name, value in states.items()}
-    return "\nGiá trị ĐANG hiển thị của các ô chọn (tin vào đây hơn lịch sử): " + json.dumps(shown, ensure_ascii=False)
+    unopened = [] if _payment_controls(snapshot) else _unopened_objects(snapshot, ctx)
+    hint = (
+        "\nĐồ vật trong phòng CHƯA mở xem: " + json.dumps(unopened, ensure_ascii=False)
+        + ". Nếu lựa chọn phụ thuộc thông tin chưa đọc, hãy mở chúng trước thay vì đoán."
+    ) if unopened and not all(states.values()) else ""
+    return note + hint + "\nGiá trị ĐANG hiển thị của các ô chọn (tin vào đây hơn lịch sử): " + json.dumps(shown, ensure_ascii=False)
 
 
 def _full_request(query: str, ctx: StepContext) -> str:
@@ -521,8 +565,11 @@ def _check_action(
         ):
             return "Ô này đang mang đúng giá trị đó. Chọn lại có thể xóa các ô phụ thuộc vào nó."
         empty = [n for n, value in selects.items() if not value]
-        if empty and item.get("role") == "button" and item is not _open_closeup(refs) and _has_form(refs):
+        in_form = item.get("region") != ROOM_REGION and item is not _open_closeup(refs)
+        if empty and item.get("role") == "button" and in_form:
             return "Còn ô chưa chọn: " + "; ".join(empty) + ". Chọn đủ trước khi bấm nút trong biểu mẫu."
+        if item.get("role") == "button" and in_form and selects and selects in (ctx.get("rejected_choices") or []):
+            return "Tổ hợp đang chọn đã bị từ chối. Đọc lại tài liệu và đổi lựa chọn trước khi gửi."
         if any(item is r for r in (*wheels, *confirms)):
             if not code:
                 return _missing_evidence(tools, ctx)
@@ -560,19 +607,26 @@ def run_agent_step(
         ctx.setdefault("closeup_texts", {})[str(close.get("region"))] = str(snapshot.get("text") or "")
     _record_inspection(snapshot, ctx)
     _note_rejected_code(snapshot, ctx)
+    _note_rejected_choice(snapshot, ctx)
+    if not snapshot.get("refs"):
+        return {"type": "wait", "reason": "Trang chưa có điều khiển nào, chờ tải xong"}
     source = _take_shortcut(_read_sources(snapshot, ctx), snapshot, ctx)
     if source:
         return source
+    ctx.pop("opening_source", None)  # model sắp tự chọn: thứ mở ra tiếp theo không phải tài liệu đang chờ
 
     tools = _tool_state(prompt)
     lock_action = _take_shortcut(_lock_step(snapshot, tools, ctx), snapshot, ctx)
     if lock_action:
         return lock_action
-    if _lock_panel(snapshot)[0] and not _evidenced_code(tools, ctx):
-        prompt += "\n" + _missing_evidence(tools, ctx) + " Cất ổ khóa và tìm dữ kiện còn thiếu."
+    at_lock = bool(_lock_panel(snapshot)[0])
+    ctx["has_dial_lock"] = at_lock or bool(ctx.get("has_dial_lock"))
+    if ctx["has_dial_lock"] and not _evidenced_code(tools, ctx):
+        prompt += "\nPhòng này có ổ khóa số. " + _missing_evidence(tools, ctx)
+        prompt += " Cất ổ khóa và tìm dữ kiện còn thiếu." if at_lock else " Chưa mở lại ổ khóa khi còn thiếu."
     elif _evidenced_code(tools, ctx):
         prompt += f"\nĐã đủ bằng chứng cho mã {_evidenced_code(tools, ctx)}. Mở ổ khóa số và đặt đúng mã này."
-    prompt += _form_state_note(snapshot) + _progress_note(snapshot, ctx)
+    prompt += _form_state_note(snapshot, ctx) + _progress_note(snapshot, ctx)
 
     fields = _payment_controls(snapshot)
     pending = []
@@ -595,7 +649,7 @@ def run_agent_step(
 
     system = llm_tools["compose_system_prompt"](route.get("context_id"))
     # seen_closeups của runner có thể cắt mất ngoại lệ ở cuối quy chế.
-    for text in documents.values():
+    for text in {t.strip() for t in (*documents.values(), *(ctx.get("closeup_texts") or {}).values())}:
         if len(text) > 520 and text[:520] in prompt:
             prompt = prompt.replace(text[:520], text, 1)
     feedback = ""
@@ -639,7 +693,10 @@ def run_agent_step(
                 r.get("ref") == action.get("ref") for r in _lock_panel(snapshot)[2]
             ):
                 _mark_lock_attempt(snapshot, ctx, _evidenced_code(tools, ctx))
-            return _with_payment_field(action, snapshot)
+            states = _select_states(snapshot)
+            if action.get("type") == "click_ref" and not fields and states and all(states.values()):
+                ctx["sent_choice"] = states
+            return _finalize_action(action, snapshot)
         feedback = f"\nHành động vừa đề xuất chưa hợp lệ. {error} Hãy lập lại kế hoạch."
     ctx["last_rejection"] = error
     ctx[CTX_REJECTED_PLANS] = int(ctx.get(CTX_REJECTED_PLANS) or 0) + 1
